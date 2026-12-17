@@ -667,6 +667,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   const specialKeys: { label: string; bytes: string }[] = [
     { label: "Esc", bytes: "\x1b" },
     { label: "Tab", bytes: "\t" },
+    { label: "Space", bytes: " " },
     { label: "^C", bytes: "\x03" },
     { label: "^D", bytes: "\x04" },
     { label: "↑", bytes: "\x1b[A" },
