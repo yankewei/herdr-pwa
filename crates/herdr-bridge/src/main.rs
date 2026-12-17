@@ -1,0 +1,173 @@
+//! herdr-bridge: a local HTTP/WebSocket + PWA gateway for herdr-core.
+
+mod config;
+mod core;
+mod server;
+mod service;
+mod state;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "herdr-bridge", version, about = "Phone PWA bridge for herdr-core")]
+struct Cli {
+    /// Path to bridge.toml (default: ~/.config/herdr-pwa/bridge.toml).
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the bridge server in the foreground.
+    Run {
+        /// Started by `service start`; recorded in the pid file.
+        #[arg(long, hide = true)]
+        managed: bool,
+    },
+    /// Report whether the bridge is running.
+    Status,
+    /// List paired devices (no tokens).
+    Devices,
+    /// Create or show the current pairing code and QR link.
+    Code {
+        /// Replace any pending code with a fresh one.
+        #[arg(long = "new")]
+        new_code: bool,
+        /// Only show an existing active code without creating a new one.
+        #[arg(long)]
+        existing: bool,
+        /// Make the primary link/QR point at public_url / Cloudflare named tunnel instead of lan_url.
+        #[arg(long)]
+        public: bool,
+        /// Accepted for the mod's JSON contract; output is always JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also write the pairing QR as an SVG in this folder.
+        #[arg(long, value_name = "DIR")]
+        qr_dir: Option<PathBuf>,
+    },
+    /// Revoke a paired device by id or id prefix.
+    Revoke { device: String },
+    /// Start or stop the bridge in the background.
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    Start,
+    Stop,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("herdr-bridge: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let (config, config_path) = config::Config::load(cli.config.as_deref())?;
+    let state_dir = service::state_dir();
+
+    match cli.cmd {
+        Cmd::Run { managed } => {
+            service::ensure_state_dir(&state_dir)?;
+            if service::health(&config).await.is_some() {
+                bail!("bridge is already running for {}", config.listen);
+            }
+            service::write_pid(&state_dir, managed)?;
+            let result = server::serve(config, state_dir.clone()).await;
+            service::remove_pid(&state_dir);
+            result
+        }
+        Cmd::Status => {
+            let status = service::status_json(&config_path, &config, &state_dir).await;
+            print_json(&status)
+        }
+        Cmd::Devices => {
+            let devices = state::list_devices(&state_dir)?;
+            print_json(&json!({"devices": devices}))
+        }
+        Cmd::Code { new_code, existing, public, json: _, qr_dir } => {
+            let now = state::now_ms();
+            let pairing = if existing && !new_code {
+                match state::current_pairing(&state_dir, now)? {
+                    Some(pairing) => pairing,
+                    None => return print_json(&json!({"pairing": null})),
+                }
+            } else {
+                state::current_or_new_pairing(&state_dir, new_code, now)?
+            };
+            let public_base = config.base_url();
+            let public_link = format!("{public_base}/#pair={}", pairing.code);
+            let lan_link = config.lan_url().map(|base| format!("{base}/#pair={}", pairing.code));
+            let preferred_base = if public { public_base } else { config.preferred_url() };
+            let preferred = format!("{preferred_base}/#pair={}", pairing.code);
+            let variant = if public { "public" } else { "lan" };
+            let qr_path = render_qr(&preferred, &pairing.code, variant, qr_dir.as_deref().unwrap_or(&state_dir))?;
+            let view = state::PairingView {
+                code: pairing.code,
+                expires_ms: pairing.expires_ms,
+                link: preferred,
+                lan_link,
+                public_link,
+                qr_path: qr_path.display().to_string(),
+            };
+            print_json(&serde_json::to_value(view)?)
+        }
+        Cmd::Revoke { device } => match state::revoke(&state_dir, &device)? {
+            Some(id) => print_json(&json!({"revoked": id})),
+            None => bail!("no paired device matches {device:?}"),
+        },
+        Cmd::Service { action } => {
+            let status = match action {
+                ServiceCmd::Start => {
+                    service::start_service(cli.config.as_deref(), &config_path, &config, &state_dir).await?
+                }
+                ServiceCmd::Stop => service::stop_service(&config_path, &config, &state_dir).await?,
+            };
+            print_json(&status)
+        }
+    }
+}
+
+fn render_qr(link: &str, code: &str, variant: &str, dir: &std::path::Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create QR folder {}", dir.display()))?;
+    let name = format!("pairing-qr-{}-{variant}.svg", code.replace('-', "").to_lowercase());
+    let path = dir.join(&name);
+    // Remove stale QR SVGs from previous pairing codes so they don't accumulate.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let text = file_name.to_string_lossy();
+            if text.starts_with("pairing-qr-") && text.ends_with(".svg") && text != name {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let qr = qrcode::QrCode::new(link.as_bytes()).map_err(|err| anyhow!("pairing QR: {err}"))?;
+    let svg = qr
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .dark_color(qrcode::render::svg::Color("#0b0f14"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .quiet_zone(true)
+        .build();
+    std::fs::write(&path, svg).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}

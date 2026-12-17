@@ -1,0 +1,22 @@
+# herdr-pwa bridge configuration (all fields are optional)
+# Default location: ~/.config/herdr-pwa/bridge.toml
+#
+# herdr-bridge runs with built-in defaults. Create or edit this file only to
+# override a port, bind address, or URL.
+
+# Local HTTP and WebSocket bind address.
+# Default is "0.0.0.0:8787" to accept both Wi-Fi LAN and local reverse proxy traffic.
+# Set to "127.0.0.1:8787" to disable direct LAN access.
+# listen = "0.0.0.0:8787"
+
+# External HTTPS URL override, for example a Cloudflare named tunnel or reverse proxy.
+# Leave unset to read a matching hostname from ~/.cloudflared/config.yml.
+# public_url = "https://herdr.example.com"
+
+# LAN URL override for same Wi-Fi access.
+# Leave unset to detect your active LAN IP at runtime.
+# lan_url = "http://192.168.1.20:8787"
+
+# Target a specific herdr-core session or socket path.
+# session = "default"
+# core_socket = "/Users/you/.local/state/herdr-core/default/default.sock"
