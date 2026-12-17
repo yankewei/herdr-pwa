@@ -80,6 +80,8 @@ pub struct PushNotification {
     pub kind: &'static str,
     pub tag: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +198,7 @@ impl PushService {
             kind: PushEventKind::Test.as_str(),
             tag: "herdr:test".into(),
             url: "/".into(),
+            badge: None,
         };
         self.deliver_to_subscriptions(&subs, PushEventKind::Test, &payload).await
     }
@@ -619,6 +622,13 @@ impl EventTracker {
         }
     }
 
+    fn blocked_count(&self) -> u32 {
+        self.terminals
+            .values()
+            .filter(|t| t.state == "live" && t.effective_status().is_some_and(|s| s.state == "blocked"))
+            .count() as u32
+    }
+
     fn apply_event(&mut self, params: &Value, now: Instant) -> Option<(PushEventKind, PushNotification)> {
         let ev_type = params.get("type").and_then(Value::as_str)?;
         let data = params.get("data").unwrap_or(&Value::Null);
@@ -685,7 +695,7 @@ impl EventTracker {
             _ => None,
         };
 
-        let (kind, notification) = candidate?;
+        let (kind, mut notification) = candidate?;
         let key = (address.to_string(), kind);
         if let Some((last_body, at)) = self.recent.get(&key)
             && *last_body == notification.body
@@ -694,6 +704,7 @@ impl EventTracker {
             return None;
         }
         self.recent.insert(key, (notification.body.clone(), now));
+        notification.badge = Some(self.blocked_count());
         Some((kind, notification))
     }
 }
@@ -738,6 +749,7 @@ fn classify_status_transition(
                     kind: PushEventKind::Blocked.as_str(),
                     tag,
                     url,
+                    badge: None,
                 },
             ))
         }
@@ -759,6 +771,7 @@ fn classify_status_transition(
                     kind: PushEventKind::Done.as_str(),
                     tag,
                     url,
+                    badge: None,
                 },
             ))
         }
@@ -781,6 +794,7 @@ fn classify_status_transition(
                     kind: PushEventKind::Error.as_str(),
                     tag,
                     url,
+                    badge: None,
                 },
             ))
         }
@@ -811,6 +825,7 @@ fn build_finished_notification(terminal: &TerminalState) -> PushNotification {
         kind: PushEventKind::Finished.as_str(),
         tag: format!("herdr:{}", terminal.address),
         url: format!("/#terminal={}", url_encode_component(&terminal.address)),
+        badge: None,
     }
 }
 
@@ -999,6 +1014,7 @@ mod tests {
         assert_eq!(notif.title, "claude-code · Needs approval");
         assert_eq!(notif.body, "Run npm test?");
         assert_eq!(notif.url, "/#terminal=t1");
+        assert_eq!(notif.badge, Some(1));
 
         // Identical blocked event does not re-trigger.
         assert!(
@@ -1027,6 +1043,7 @@ mod tests {
             .unwrap();
         assert_eq!(kind, PushEventKind::Done);
         assert_eq!(notif.title, "claude-code · Done");
+        assert_eq!(notif.badge, Some(0));
 
         // live -> finished triggers Finished.
         let (kind, notif) = tracker
@@ -1041,6 +1058,7 @@ mod tests {
             .unwrap();
         assert_eq!(kind, PushEventKind::Finished);
         assert_eq!(notif.title, "claude-code · Exit 1");
+        assert_eq!(notif.badge, Some(0));
     }
 
     #[test]

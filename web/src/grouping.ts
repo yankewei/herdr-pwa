@@ -165,9 +165,10 @@ function pickGroupPath(terminals: TerminalRecord[], projectName: string): string
 
 export function groupTerminalsByProject(
   map: Record<string, TerminalRecord>,
-  options?: { liveOnly?: boolean },
+  options?: { liveOnly?: boolean; blockedOnly?: boolean },
 ): ProjectGroup[] {
   const liveOnly = options?.liveOnly ?? false;
+  const blockedOnly = options?.blockedOnly ?? false;
   const buckets = new Map<
     string,
     {
@@ -180,6 +181,7 @@ export function groupTerminalsByProject(
 
   for (const t of Object.values(map)) {
     if (liveOnly && t.state !== "live") continue;
+    if (blockedOnly && statusBadge(t).tone !== "blocked") continue;
     const resolved = resolveProject(t, map);
     const key = `${resolved.machine ?? ""}\0${resolved.name}`;
     let bucket = buckets.get(key);

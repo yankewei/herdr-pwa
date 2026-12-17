@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AgentIcon from "./AgentIcon";
 import { describeError, getMe, getPushStatus, pairDevice, rpc, wsUrl } from "./api";
 import { groupTerminalsByProject, projectAvatar, projectToneIndex, visibleLabels } from "./grouping";
+import { haptic, runViewTransition, setAppBadge, type BeforeInstallPromptEvent } from "./native";
 import { getBrowserSubscription } from "./push";
 import PushPanel from "./PushPanel";
 import TerminalView from "./TerminalView";
@@ -107,6 +108,20 @@ function bridgeHost(baseUrl: string): string {
   }
 }
 
+type TerminalFilter = "all" | "live" | "blocked";
+
+function readInitialFilter(): TerminalFilter {
+  const params = new URLSearchParams(location.search);
+  const raw = params.get("filter");
+  if (raw === "live" || raw === "blocked") {
+    params.delete("filter");
+    const qs = params.toString();
+    history.replaceState(history.state, "", location.pathname + (qs ? `?${qs}` : "") + location.hash);
+    return raw;
+  }
+  return "all";
+}
+
 export default function App() {
   const [phase, setPhase] = useState<"boot" | "pair" | "app">("boot");
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -118,13 +133,45 @@ export default function App() {
   const [code, setCode] = useState("");
   const [pairing, setPairing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [filter, setFilter] = useState<"all" | "live">("all");
+  const [filter, setFilter] = useState<TerminalFilter>(readInitialFilter);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
   const [pushOpen, setPushOpen] = useState(false);
   const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
   const [browserSubscribed, setBrowserSubscribed] = useState(false);
   const pairAttempted = useRef(false);
   const pendingTerminal = useRef<string | null>(null);
+  const listRef = useRef<HTMLElement | null>(null);
+  const pullContentRef = useRef<HTMLDivElement | null>(null);
+  const pullIndicatorRef = useRef<HTMLDivElement | null>(null);
+  const closingPushRef = useRef(false);
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
+
+  const historyPath = () => location.pathname + location.search;
+
+  const openTerminal = useCallback((address: string) => {
+    haptic(8);
+    runViewTransition(() => {
+      setSelected(address);
+      const currentState = history.state;
+      if (currentState && typeof currentState === "object" && "herdrPush" in currentState && currentState.herdrPush) {
+        const next = { ...currentState };
+        delete (next as { herdrPush?: boolean }).herdrPush;
+        history.replaceState(next, "", historyPath());
+      }
+      history.pushState({ herdrTerminal: address }, "", historyPath());
+    }, "forward");
+  }, []);
+
+  const closeTerminal = useCallback(() => {
+    const state = history.state as { herdrTerminal?: string | null } | null;
+    if (state && typeof state.herdrTerminal === "string") {
+      history.back();
+    } else {
+      runViewTransition(() => setSelected(null), "back");
+    }
+  }, []);
 
   const loadMe = useCallback(async () => {
     try {
@@ -143,10 +190,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
+  }, []);
+
+  const promptInstall = useCallback(async () => {
+    if (!installPrompt) return;
+    haptic(8);
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        setInstallPrompt(null);
+      }
+    } catch {
+      setInstallPrompt(null);
+    }
+  }, [installPrompt]);
+
+  useEffect(() => {
     const onUnauthorized = () => {
+      history.replaceState(null, "", location.pathname + location.search);
+      closingPushRef.current = false;
       setPhase("pair");
       setMe(null);
       setSelected(null);
+      setPushOpen(false);
     };
     window.addEventListener("herdr-unauthorized", onUnauthorized);
     return () => window.removeEventListener("herdr-unauthorized", onUnauthorized);
@@ -197,13 +275,29 @@ export default function App() {
       history.replaceState(null, "", location.pathname + location.search);
       if (addr) {
         pendingTerminal.current = addr;
-        setSelected((prev) => (terminals[addr] ? addr : prev));
+        if (terminals[addr]) openTerminal(addr);
       }
     };
     readHashTerminal();
     window.addEventListener("hashchange", readHashTerminal);
     return () => window.removeEventListener("hashchange", readHashTerminal);
-  }, [terminals]);
+  }, [terminals, openTerminal]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      closingPushRef.current = false;
+      const state = (history.state ?? {}) as { herdrTerminal?: string | null; herdrPush?: boolean };
+      const nextSelected = typeof state.herdrTerminal === "string" ? state.herdrTerminal : null;
+      setPushOpen(Boolean(state.herdrPush));
+      if (nextSelected !== selectedRef.current) {
+        runViewTransition(() => setSelected(nextSelected), nextSelected ? "forward" : "back");
+      } else {
+        setSelected(nextSelected);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -211,14 +305,17 @@ export default function App() {
       const data = ev.data as { type?: string; terminal?: string } | null;
       if (data?.type === "herdr-open-terminal" && typeof data.terminal === "string" && data.terminal) {
         const addr = data.terminal;
-        pendingTerminal.current = addr;
         setPushOpen(false);
-        setSelected((prev) => (terminals[addr] ? addr : prev));
+        if (terminals[addr]) {
+          openTerminal(addr);
+        } else {
+          pendingTerminal.current = addr;
+        }
       }
     };
     navigator.serviceWorker.addEventListener("message", onSwMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
-  }, [terminals]);
+  }, [terminals, openTerminal]);
 
   const loadPushState = useCallback(async () => {
     try {
@@ -227,6 +324,25 @@ export default function App() {
       setBrowserSubscribed(Boolean(sub && status.endpoints.includes(sub.endpoint)));
     } catch {
       // Non-fatal: push panel will retry when opened.
+    }
+  }, []);
+
+  const openPush = useCallback(() => {
+    haptic(6);
+    const state = history.state && typeof history.state === "object" ? { ...history.state } : {};
+    history.pushState({ ...state, herdrPush: true }, "", historyPath());
+    setPushOpen(true);
+    void loadPushState();
+  }, [loadPushState]);
+
+  const closePush = useCallback(() => {
+    if (closingPushRef.current) return;
+    const state = history.state as { herdrPush?: boolean } | null;
+    if (state && state.herdrPush) {
+      closingPushRef.current = true;
+      history.back();
+    } else {
+      setPushOpen(false);
     }
   }, []);
 
@@ -255,6 +371,131 @@ export default function App() {
     }
   }, []);
 
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  // Native pull-to-refresh on the terminal list.
+  useEffect(() => {
+    if (phase !== "app") return;
+    const list = listRef.current;
+    const content = pullContentRef.current;
+    const indicator = pullIndicatorRef.current;
+    if (!list || !content || !indicator) return;
+
+    const maxPull = 120;
+    const threshold = 60;
+    const holdHeight = 52;
+    let tracking = false;
+    let pulling = false;
+    let busy = false;
+    let startY = 0;
+    let dist = 0;
+    let touchId: number | null = null;
+
+    const reduced = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    const rubberband = (overshoot: number) => (overshoot * maxPull * 0.55) / (maxPull + 0.55 * Math.abs(overshoot));
+
+    const applyPull = (value: number) => {
+      content.style.transform = value > 0 ? `translate3d(0, ${value}px, 0)` : "";
+      indicator.style.opacity = String(Math.min(1, value / 36));
+      indicator.style.transform = value > 0 ? `scale(${Math.min(1, 0.6 + value / 150)})` : "";
+      indicator.style.setProperty("--pull-rot", `${value * 2.6}deg`);
+      indicator.classList.toggle("ready", value >= threshold);
+    };
+
+    const collapse = (ms: number) => {
+      const duration = reduced() ? 0 : ms;
+      content.style.transition = duration ? `transform ${duration}ms cubic-bezier(0.32, 0.72, 0, 1)` : "none";
+      indicator.style.transition = duration ? `opacity ${duration}ms ease, transform ${duration}ms ease` : "none";
+      content.style.transform = "";
+      indicator.style.opacity = "0";
+      indicator.style.transform = "";
+      indicator.classList.remove("ready", "spinning");
+    };
+
+    const onStart = (e: TouchEvent) => {
+      if (busy || e.touches.length !== 1 || list.scrollTop > 0) return;
+      touchId = e.touches[0].identifier;
+      startY = e.touches[0].clientY;
+      dist = 0;
+      tracking = true;
+      pulling = false;
+    };
+
+    const onMove = (e: TouchEvent) => {
+      if (!tracking || touchId == null) return;
+      const t = Array.from(e.touches).find((item) => item.identifier === touchId);
+      if (!t) return;
+      if (list.scrollTop > 0) {
+        tracking = false;
+        if (pulling) {
+          pulling = false;
+          collapse(200);
+        }
+        return;
+      }
+      const dy = t.clientY - startY;
+      if (dy <= 0) {
+        if (pulling) {
+          pulling = false;
+          dist = 0;
+          collapse(180);
+        }
+        return;
+      }
+      if (!pulling) {
+        if (dy < 6) return;
+        pulling = true;
+        content.style.transition = "none";
+        indicator.style.transition = "none";
+      }
+      if (e.cancelable) e.preventDefault();
+      dist = rubberband(dy);
+      applyPull(dist);
+    };
+
+    const onEnd = () => {
+      if (!tracking) return;
+      tracking = false;
+      touchId = null;
+      if (!pulling) return;
+      pulling = false;
+      if (dist >= threshold) {
+        busy = true;
+        dist = 0;
+        haptic(12);
+        indicator.classList.remove("ready");
+        indicator.classList.add("spinning");
+        indicator.style.opacity = "1";
+        indicator.style.transform = "";
+        content.style.transition = reduced() ? "none" : "transform 220ms cubic-bezier(0.32, 0.72, 0, 1)";
+        content.style.transform = `translate3d(0, ${holdHeight}px, 0)`;
+        void Promise.resolve(refreshRef.current()).finally(() => {
+          busy = false;
+          collapse(220);
+        });
+      } else {
+        dist = 0;
+        collapse(200);
+      }
+    };
+
+    list.addEventListener("touchstart", onStart, { passive: true });
+    list.addEventListener("touchmove", onMove, { passive: false });
+    list.addEventListener("touchend", onEnd, { passive: true });
+    list.addEventListener("touchcancel", onEnd, { passive: true });
+    return () => {
+      list.removeEventListener("touchstart", onStart);
+      list.removeEventListener("touchmove", onMove);
+      list.removeEventListener("touchend", onEnd);
+      list.removeEventListener("touchcancel", onEnd);
+      content.style.transform = "";
+      content.style.transition = "";
+      indicator.style.opacity = "0";
+      indicator.classList.remove("ready", "spinning");
+    };
+  }, [phase]);
+
   useEffect(() => {
     if (phase !== "app") return;
     let disposed = false;
@@ -272,12 +513,35 @@ export default function App() {
       }
     };
 
-    const onVisibility = () => sendVisibility(socket, document.visibilityState === "visible");
+    const reconnectNow = () => {
+      if (disposed) return;
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (timer != null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      attempt = 0;
+      connect();
+    };
+
+    const onVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      sendVisibility(socket, visible);
+      if (visible) reconnectNow();
+    };
     const onPageHide = () => sendVisibility(socket, false);
-    const onPageShow = () => sendVisibility(socket, document.visibilityState === "visible");
+    const onPageShow = () => {
+      const visible = document.visibilityState === "visible";
+      sendVisibility(socket, visible);
+      if (visible) reconnectNow();
+    };
+    const onOnline = () => reconnectNow();
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
 
     const connect = () => {
       if (disposed) return;
@@ -359,6 +623,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
       if (timer != null) window.clearTimeout(timer);
       socket?.close();
     };
@@ -381,13 +646,21 @@ export default function App() {
 
   const allList = useMemo(() => Object.values(terminals), [terminals]);
   const groups = useMemo(
-    () => groupTerminalsByProject(terminals, { liveOnly: filter === "live" }),
+    () =>
+      groupTerminalsByProject(terminals, {
+        liveOnly: filter === "live",
+        blockedOnly: filter === "blocked",
+      }),
     [terminals, filter],
   );
   const current = selected ? terminals[selected] : undefined;
   const liveCount = useMemo(() => allList.filter((t) => t.state === "live").length, [allList]);
   const finishedCount = allList.length - liveCount;
   const blockedCount = useMemo(() => allList.filter((t) => statusBadge(t).tone === "blocked").length, [allList]);
+
+  useEffect(() => {
+    setAppBadge(phase === "app" ? blockedCount : 0);
+  }, [phase, blockedCount]);
 
   const toggleGroup = useCallback((key: string, currentlyCollapsed: boolean) => {
     setCollapsedOverrides((prev) => ({ ...prev, [key]: !currentlyCollapsed }));
@@ -397,11 +670,21 @@ export default function App() {
     const target = pendingTerminal.current;
     if (target && terminals[target]) {
       pendingTerminal.current = null;
-      setSelected(target);
+      openTerminal(target);
       return;
     }
-    if (selected && !terminals[selected]) setSelected(null);
-  }, [selected, terminals]);
+    if (selected && !terminals[selected]) {
+      openTerminalCleanup();
+    }
+  }, [selected, terminals, openTerminal]);
+
+  function openTerminalCleanup() {
+    const state = history.state as { herdrTerminal?: string | null } | null;
+    if (state && typeof state.herdrTerminal === "string") {
+      history.replaceState(null, "", historyPath());
+    }
+    runViewTransition(() => setSelected(null), "back");
+  }
 
   if (phase === "boot") {
     return (
@@ -461,12 +744,13 @@ export default function App() {
     );
   }
 
-  if (current) {
-    return <TerminalView key={current.address} terminal={current} onBack={() => setSelected(null)} />;
-  }
-
   return (
-    <div className="app-shell">
+    <>
+    <div
+      className="app-shell"
+      aria-hidden={current || pushOpen ? true : undefined}
+      inert={current || pushOpen ? true : undefined}
+    >
       <header className="app-header">
         <div className="brand">
           <span className="brand-glyph" aria-hidden="true">
@@ -485,13 +769,25 @@ export default function App() {
             <span className="dot" />
             {connected ? "Live" : "Offline"}
           </span>
+          {installPrompt && (
+            <button
+              type="button"
+              className="icon-button install-ready"
+              onClick={() => void promptInstall()}
+              aria-label="Install Herdr app"
+              title="Install Herdr app"
+            >
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 3v12" />
+                <path d="M7 11l5 5 5-5" />
+                <path d="M5 20h14" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className={`icon-button ${pushStatus?.subscribed && browserSubscribed ? "bell-active" : ""}`}
-            onClick={() => {
-              setPushOpen(true);
-              void loadPushState();
-            }}
+            onClick={openPush}
             aria-label="Push notifications"
             title={pushStatus?.subscribed && browserSubscribed ? "Notifications enabled" : "Configure push notifications"}
           >
@@ -510,7 +806,23 @@ export default function App() {
         </div>
       </header>
 
-      <main className="terminal-list">
+      <main className="terminal-list" ref={listRef}>
+        <div className="pull-indicator" ref={pullIndicatorRef} aria-hidden="true">
+          <svg
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <path d="M21 3v6h-6" />
+          </svg>
+        </div>
+        <div className="terminal-list-content" ref={pullContentRef}>
         {listError && (
           <div className="notice error" role="alert">
             {listError}
@@ -527,19 +839,39 @@ export default function App() {
               </span>
             )}
           </div>
-          {finishedCount > 0 ? (
+          {finishedCount > 0 || blockedCount > 0 || filter !== "all" ? (
             <div className="filter-pills" role="group" aria-label="Filter terminals">
-              <button
-                type="button"
-                className={`filter-pill ${filter === "live" ? "active" : ""}`}
-                onClick={() => setFilter("live")}
-              >
-                Live ({liveCount})
-              </button>
+              {(blockedCount > 0 || filter === "blocked") && (
+                <button
+                  type="button"
+                  className={`filter-pill ${filter === "blocked" ? "active" : ""}`}
+                  onClick={() => {
+                    haptic(5);
+                    setFilter("blocked");
+                  }}
+                >
+                  Needs you ({blockedCount})
+                </button>
+              )}
+              {(finishedCount > 0 || filter === "live") && (
+                <button
+                  type="button"
+                  className={`filter-pill ${filter === "live" ? "active" : ""}`}
+                  onClick={() => {
+                    haptic(5);
+                    setFilter("live");
+                  }}
+                >
+                  Live ({liveCount})
+                </button>
+              )}
               <button
                 type="button"
                 className={`filter-pill ${filter === "all" ? "active" : ""}`}
-                onClick={() => setFilter("all")}
+                onClick={() => {
+                  haptic(5);
+                  setFilter("all");
+                }}
               >
                 All ({allList.length})
               </button>
@@ -574,6 +906,17 @@ export default function App() {
           </div>
         )}
 
+        {allList.length > 0 && groups.length === 0 && filter === "blocked" && (
+          <div className="empty-state">
+            <div className="empty-icon">›_</div>
+            <h2>All caught up</h2>
+            <p className="muted">No terminals are waiting for input right now.</p>
+            <button type="button" className="ghost empty-action" onClick={() => setFilter("all")}>
+              Show all ({allList.length})
+            </button>
+          </div>
+        )}
+
         {groups.map((group) => {
           const isFinishedOnly = group.liveCount === 0;
           const defaultCollapsed = isFinishedOnly && liveCount > 0;
@@ -595,7 +938,10 @@ export default function App() {
                 type="button"
                 className="project-header"
                 aria-expanded={!collapsed}
-                onClick={() => toggleGroup(group.key, collapsed)}
+                onClick={() => {
+                  haptic(5);
+                  toggleGroup(group.key, collapsed);
+                }}
               >
                 <span className={`project-avatar tone-${toneIndex}`} aria-hidden="true">
                   {projectAvatar(group.name)}
@@ -651,7 +997,7 @@ export default function App() {
                         type="button"
                         key={t.address}
                         className={`terminal-row ${t.state === "finished" ? "finished" : ""}`}
-                        onClick={() => setSelected(t.address)}
+                        onClick={() => openTerminal(t.address)}
                       >
                         <AgentIcon terminal={t} size="md" />
                         <div className="terminal-row-body">
@@ -690,18 +1036,25 @@ export default function App() {
             </section>
           );
         })}
+        </div>
       </main>
-      <PushPanel
-        open={pushOpen}
-        status={pushStatus}
-        browserSubscribed={browserSubscribed}
-        publicUrl={me?.bridge.base_url}
-        onClose={() => setPushOpen(false)}
-        onUpdated={(next, subscribed) => {
-          setPushStatus(next);
-          setBrowserSubscribed(subscribed);
-        }}
-      />
     </div>
+    {current && (
+      <div className="terminal-layer" inert={pushOpen ? true : undefined} aria-hidden={pushOpen ? true : undefined}>
+        <TerminalView key={current.address} terminal={current} onBack={closeTerminal} />
+      </div>
+    )}
+    <PushPanel
+      open={pushOpen}
+      status={pushStatus}
+      browserSubscribed={browserSubscribed}
+      publicUrl={me?.bridge.base_url}
+      onClose={closePush}
+      onUpdated={(next, subscribed) => {
+        setPushStatus(next);
+        setBrowserSubscribed(subscribed);
+      }}
+    />
+    </>
   );
 }

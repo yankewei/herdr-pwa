@@ -4,6 +4,15 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import AgentIcon from "./AgentIcon";
 import { describeError, getMe, rpc, wsUrl } from "./api";
+import {
+  getSavedWakeLockPref,
+  haptic,
+  isWakeLockSupported,
+  prefersReducedMotion,
+  requestScreenWakeLock,
+  saveWakeLockPref,
+  type WakeLockSentinelLike,
+} from "./native";
 import { statusBadge, terminalTitle, type TerminalRecord } from "./types";
 
 const DATA = 0;
@@ -15,6 +24,60 @@ const SIZE_CONTROL = 7;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const LIGHT_THEME = {
+  background: "#ffffff",
+  foreground: "#18202a",
+  cursor: "#0f766e",
+  cursorAccent: "#ffffff",
+  selectionBackground: "#0d948833",
+  black: "#18202a",
+  red: "#dc2626",
+  green: "#15803d",
+  yellow: "#b45309",
+  blue: "#2563eb",
+  magenta: "#9333ea",
+  cyan: "#0e7490",
+  white: "#64748b",
+  brightBlack: "#64748b",
+  brightRed: "#ef4444",
+  brightGreen: "#16a34a",
+  brightYellow: "#d97706",
+  brightBlue: "#3b82f6",
+  brightMagenta: "#a855f7",
+  brightCyan: "#0891b2",
+  brightWhite: "#334155",
+};
+
+const DARK_THEME = {
+  background: "#0b0f14",
+  foreground: "#e6edf3",
+  cursor: "#2dd4bf",
+  cursorAccent: "#0b0f14",
+  selectionBackground: "#2dd4bf40",
+  black: "#484f58",
+  red: "#ff7b72",
+  green: "#3fb950",
+  yellow: "#d29922",
+  blue: "#58a6ff",
+  magenta: "#bc8cff",
+  cyan: "#39c5cf",
+  white: "#b1bac4",
+  brightBlack: "#6e7681",
+  brightRed: "#ffa198",
+  brightGreen: "#56d364",
+  brightYellow: "#e3b341",
+  brightBlue: "#79c0ff",
+  brightMagenta: "#d2a8ff",
+  brightCyan: "#56d4dd",
+  brightWhite: "#f0f6fc",
+};
+
+function colorSchemeQuery(): MediaQueryList | null {
+  return typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-color-scheme: dark)")
+    : null;
+}
 
 type OverlayState = { title: string; detail?: string; retry?: boolean };
 
@@ -58,6 +121,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   const badge = statusBadge(terminal);
   const title = terminalTitle(terminal);
 
+  const screenRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -73,6 +137,10 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   const [read, setRead] = useState<{ text: string; loading: boolean; error?: string } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [viewportHeight, setViewportHeight] = useState<number | null>(null);
+  const [confirmKill, setConfirmKill] = useState(false);
+  const wakeLockSupported = isWakeLockSupported();
+  const [keepAwake, setKeepAwake] = useState<boolean>(getSavedWakeLockPref);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
 
   const sendFrame = useCallback((kind: number, payload: Uint8Array) => {
     const ws = wsRef.current;
@@ -116,29 +184,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       fontSize: window.innerWidth < 390 ? 12 : 13,
       lineHeight: 1.12,
       fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-      theme: {
-        background: "#ffffff",
-        foreground: "#18202a",
-        cursor: "#0f766e",
-        cursorAccent: "#ffffff",
-        selectionBackground: "#0d948833",
-        black: "#18202a",
-        red: "#dc2626",
-        green: "#15803d",
-        yellow: "#b45309",
-        blue: "#2563eb",
-        magenta: "#9333ea",
-        cyan: "#0e7490",
-        white: "#64748b",
-        brightBlack: "#64748b",
-        brightRed: "#ef4444",
-        brightGreen: "#16a34a",
-        brightYellow: "#d97706",
-        brightBlue: "#3b82f6",
-        brightMagenta: "#a855f7",
-        brightCyan: "#0891b2",
-        brightWhite: "#334155",
-      },
+      theme: colorSchemeQuery()?.matches ? DARK_THEME : LIGHT_THEME,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -312,6 +358,124 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
   }, [isLive, terminal.address, sendBytes]);
 
+  // Follow system light/dark appearance while a terminal is open.
+  useEffect(() => {
+    const mq = colorSchemeQuery();
+    const apply = () => {
+      const term = termRef.current;
+      if (term) term.options.theme = mq?.matches ? DARK_THEME : LIGHT_THEME;
+    };
+    apply();
+    mq?.addEventListener("change", apply);
+    return () => mq?.removeEventListener("change", apply);
+  }, []);
+
+  // Edge-swipe from the left to go back, matching iOS navigation.
+  useEffect(() => {
+    const screen = screenRef.current;
+    if (!screen) return;
+    let tracking = false;
+    let active = false;
+    let touchId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lastT = 0;
+    let vx = 0;
+
+    const resetSnapBack = () => {
+      screen.style.transition = prefersReducedMotion()
+        ? "none"
+        : "transform 260ms cubic-bezier(0.32, 0.72, 0, 1)";
+      screen.style.transform = "";
+      window.setTimeout(() => {
+        screen.style.transition = "";
+      }, 280);
+    };
+
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || overlay || confirmKill) return;
+      const t = e.touches[0];
+      const rect = screen.getBoundingClientRect();
+      if (t.clientX - rect.left > 26) return;
+      if ((e.target as HTMLElement).closest("input, textarea, button")) return;
+      tracking = true;
+      active = false;
+      touchId = t.identifier;
+      startX = t.clientX;
+      startY = t.clientY;
+      lastX = t.clientX;
+      lastT = performance.now();
+      vx = 0;
+    };
+
+    const onMove = (e: TouchEvent) => {
+      if (!tracking || touchId == null) return;
+      const t = Array.from(e.touches).find((item) => item.identifier === touchId);
+      if (!t) return;
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      if (!active) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (dx > Math.abs(dy) * 1.2 && dx > 0) {
+          active = true;
+          screen.style.transition = "none";
+        } else {
+          tracking = false;
+          return;
+        }
+      }
+      if (e.cancelable) e.preventDefault();
+      const now = performance.now();
+      const dt = Math.max(1, now - lastT);
+      vx = vx * 0.4 + ((t.clientX - lastX) / dt) * 0.6;
+      lastX = t.clientX;
+      lastT = now;
+      const width = screen.getBoundingClientRect().width || window.innerWidth;
+      const x = Math.max(0, Math.min(dx, width * 0.65));
+      screen.style.transform = `translate3d(${x}px, 0, 0)`;
+    };
+
+    const finish = (e: TouchEvent) => {
+      if (!tracking) return;
+      const wasActive = active;
+      tracking = false;
+      active = false;
+      touchId = null;
+      if (!wasActive) return;
+      const t = e.changedTouches[0];
+      const dx = t ? t.clientX - startX : 0;
+      const width = screen.getBoundingClientRect().width || window.innerWidth;
+      const shouldClose = dx > Math.min(96, width * 0.28) || (vx > 0.45 && dx > 24);
+      if (shouldClose) {
+        haptic(6);
+        onBack();
+      } else {
+        resetSnapBack();
+      }
+    };
+
+    screen.addEventListener("touchstart", onStart, { passive: true });
+    screen.addEventListener("touchmove", onMove, { passive: false });
+    screen.addEventListener("touchend", finish, { passive: true });
+    screen.addEventListener("touchcancel", finish, { passive: true });
+    return () => {
+      screen.removeEventListener("touchstart", onStart);
+      screen.removeEventListener("touchmove", onMove);
+      screen.removeEventListener("touchend", finish);
+      screen.removeEventListener("touchcancel", finish);
+    };
+  }, [onBack, overlay, confirmKill]);
+
+  useEffect(() => {
+    if (!confirmKill) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConfirmKill(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmKill]);
+
   // Keep the terminal screen fitted to the visual viewport so the iOS soft
   // keyboard never covers the keybar or composer.
   useEffect(() => {
@@ -329,6 +493,58 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       vv.removeEventListener("scroll", sync);
     };
   }, []);
+
+  // Keep the screen awake while viewing a live terminal, re-acquiring after backgrounding.
+  useEffect(() => {
+    if (!isLive || !wakeLockSupported || !keepAwake) {
+      setWakeLockActive(false);
+      return;
+    }
+    let disposed = false;
+    let sentinel: WakeLockSentinelLike | null = null;
+
+    const onRelease = () => {
+      sentinel = null;
+      if (!disposed) setWakeLockActive(false);
+    };
+
+    const acquire = async () => {
+      if (disposed || document.visibilityState !== "visible") return;
+      if (sentinel && !sentinel.released) return;
+      const next = await requestScreenWakeLock();
+      if (!next) {
+        if (!disposed) setWakeLockActive(false);
+        return;
+      }
+      if (disposed) {
+        void next.release().catch(() => {});
+        return;
+      }
+      sentinel = next;
+      sentinel.addEventListener("release", onRelease, { once: true });
+      setWakeLockActive(true);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void acquire();
+      }
+    };
+
+    void acquire();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      const current = sentinel;
+      sentinel = null;
+      setWakeLockActive(false);
+      if (current && !current.released) {
+        current.removeEventListener("release", onRelease);
+        void current.release().catch(() => {});
+      }
+    };
+  }, [isLive, wakeLockSupported, keepAwake]);
 
   // Attach stream with automatic reconnect for live terminals.
   useEffect(() => {
@@ -548,9 +764,32 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       };
     };
 
+    const reconnectNow = () => {
+      if (stopped || fatal) return;
+      const current = wsRef.current;
+      if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (retryTimer != null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      retry = 0;
+      connect();
+    };
+
+    const onOnline = () => reconnectNow();
+    const onVisibilityReconnect = () => {
+      if (document.visibilityState === "visible") reconnectNow();
+    };
+
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibilityReconnect);
     connect();
     return () => {
       stopped = true;
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibilityReconnect);
       if (retryTimer != null) window.clearTimeout(retryTimer);
       closeSocket();
     };
@@ -629,6 +868,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   }, [isLive, terminal.address, terminal.finished_ms]);
 
   const interrupt = async () => {
+    haptic(8);
     setFlash(null);
     try {
       const result = await rpc<{ outcome: string; key: string }>("terminal.interrupt", { terminal: terminal.address });
@@ -639,7 +879,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   };
 
   const kill = async () => {
-    if (!window.confirm(`Kill ${terminal.address}?`)) return;
+    haptic([12, 40, 18]);
     setFlash(null);
     try {
       await rpc("terminal.kill", { terminal: terminal.address });
@@ -652,6 +892,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     event.preventDefault();
     const text = composer;
     if (!text.trim() || sending) return;
+    haptic(6);
     setSending(true);
     setFlash(null);
     try {
@@ -680,7 +921,11 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   ];
 
   return (
-    <div className="terminal-screen" style={viewportHeight ? { height: `${viewportHeight}px` } : undefined}>
+    <div
+      className="terminal-screen"
+      ref={screenRef}
+      style={viewportHeight ? { height: `${viewportHeight}px` } : undefined}
+    >
       <header className="term-header">
         <button className="back-button" onClick={onBack} aria-label="Back to terminals">
           ‹
@@ -699,7 +944,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             <button className="term-action" onClick={() => void interrupt()}>
               Stop
             </button>
-            <button className="term-action danger" onClick={() => void kill()}>
+            <button className="term-action danger" onClick={() => setConfirmKill(true)}>
               Kill
             </button>
           </>
@@ -753,11 +998,37 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
                 className="key-button"
                 onPointerDown={(e) => e.preventDefault()}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => sendBytes(key.bytes)}
+                onClick={() => {
+                  haptic(5);
+                  sendBytes(key.bytes);
+                }}
               >
                 {key.label}
               </button>
             ))}
+            {wakeLockSupported && (
+              <button
+                type="button"
+                className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
+                aria-pressed={keepAwake}
+                aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
+                title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  haptic(6);
+                  const next = !keepAwake;
+                  setKeepAwake(next);
+                  saveWakeLockPref(next);
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+                <span>Awake</span>
+              </button>
+            )}
           </div>
 
           <form className="composer" onSubmit={sendText}>
@@ -768,6 +1039,8 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
               aria-label="Send text to terminal"
               autoCapitalize="off"
               autoCorrect="off"
+              autoComplete="off"
+              enterKeyHint="send"
               spellCheck={false}
               disabled={sending}
             />
@@ -785,6 +1058,42 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
           {read?.loading && <div className="muted read-loading">Reading saved screen…</div>}
           {read?.error && <div className="notice error">{read.error}</div>}
           {read && !read.loading && !read.error && <pre className="read-text">{read.text}</pre>}
+        </div>
+      )}
+      {confirmKill && (
+        <div className="alert-backdrop" role="presentation" onClick={() => setConfirmKill(false)}>
+          <div
+            className="alert-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="kill-alert-title"
+            aria-describedby="kill-alert-detail"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="alert-body">
+              <div className="alert-title" id="kill-alert-title">
+                Kill terminal?
+              </div>
+              <div className="alert-detail" id="kill-alert-detail">
+                This ends {terminal.address} and any running process inside it.
+              </div>
+            </div>
+            <div className="alert-actions">
+              <button type="button" className="alert-action cancel" autoFocus onClick={() => setConfirmKill(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="alert-action destructive"
+                onClick={() => {
+                  setConfirmKill(false);
+                  void kill();
+                }}
+              >
+                Kill
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

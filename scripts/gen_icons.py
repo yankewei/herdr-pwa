@@ -88,6 +88,30 @@ def make_icon(size):
     return png_bytes(size, size, rows)
 
 
+def make_monochrome_badge(size):
+    """Generate a white-on-transparent monochrome alpha mask for Android notification badges."""
+    rows = []
+    chevron = [(size * 0.17, size * 0.27), (size * 0.47, size * 0.50), (size * 0.17, size * 0.73)]
+    chevron_stroke = size * 0.085
+    bar_start = (size * 0.52, size * 0.73)
+    bar_end = (size * 0.84, size * 0.73)
+    bar_stroke = size * 0.078
+    aa = 1.2
+    for y in range(size):
+        row = bytearray()
+        for x in range(size):
+            d1 = dist_to_segment(x, y, chevron[0][0], chevron[0][1], chevron[1][0], chevron[1][1])
+            d2 = dist_to_segment(x, y, chevron[1][0], chevron[1][1], chevron[2][0], chevron[2][1])
+            d_chev = min(d1, d2)
+            d_bar = dist_to_segment(x, y, bar_start[0], bar_start[1], bar_end[0], bar_end[1])
+            a_chev = max(0.0, min(1.0, (chevron_stroke + aa * 0.5 - d_chev) / aa))
+            a_bar = max(0.0, min(1.0, (bar_stroke + aa * 0.5 - d_bar) / aa))
+            alpha = int(round(max(a_chev, a_bar) * 255))
+            row.extend((255, 255, 255, alpha))
+        rows.append(row)
+    return png_bytes(size, size, rows)
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "web/public")
     out.mkdir(parents=True, exist_ok=True)
@@ -99,6 +123,9 @@ def main():
     ]:
         (out / name).write_bytes(make_icon(size))
         print("wrote", out / name)
+    badge_path = out / "badge-monochrome.png"
+    badge_path.write_bytes(make_monochrome_badge(96))
+    print("wrote", badge_path)
 
 
 if __name__ == "__main__":
