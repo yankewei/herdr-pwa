@@ -2,6 +2,7 @@
 
 mod config;
 mod core;
+mod push;
 mod server;
 mod service;
 mod state;

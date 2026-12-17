@@ -60,6 +60,27 @@ export interface ApiErrorBody {
   hint?: string;
 }
 
+export interface PushPrefs {
+  blocked: boolean;
+  done: boolean;
+  error: boolean;
+  finished: boolean;
+}
+
+export interface PushStatusResponse {
+  public_key: string;
+  subscribed: boolean;
+  endpoints: string[];
+  prefs: PushPrefs;
+}
+
+export interface PushTestResponse {
+  sent: number;
+  failed: number;
+  pruned: number;
+  errors?: string[];
+}
+
 /** Event notification params as delivered by herdr-core. */
 export interface EventParams {
   seq: number;

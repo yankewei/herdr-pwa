@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AgentIcon from "./AgentIcon";
-import { describeError, getMe, pairDevice, rpc, wsUrl } from "./api";
+import { describeError, getMe, getPushStatus, pairDevice, rpc, wsUrl } from "./api";
 import { groupTerminalsByProject, projectAvatar, projectToneIndex, visibleLabels } from "./grouping";
+import { getBrowserSubscription } from "./push";
+import PushPanel from "./PushPanel";
 import TerminalView from "./TerminalView";
-import { statusBadge, terminalSubtitle, terminalTitle, type EventParams, type MeResponse, type TerminalRecord } from "./types";
+import {
+  statusBadge,
+  terminalSubtitle,
+  terminalTitle,
+  type EventParams,
+  type MeResponse,
+  type PushStatusResponse,
+  type TerminalRecord,
+} from "./types";
 
 function deviceName(): string {
   const ua = navigator.userAgent;
@@ -110,7 +120,11 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [filter, setFilter] = useState<"all" | "live">("all");
   const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
+  const [pushOpen, setPushOpen] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
+  const [browserSubscribed, setBrowserSubscribed] = useState(false);
   const pairAttempted = useRef(false);
+  const pendingTerminal = useRef<string | null>(null);
 
   const loadMe = useCallback(async () => {
     try {
@@ -170,6 +184,62 @@ export default function App() {
     void run();
   }, [loadMe]);
 
+  useEffect(() => {
+    const readHashTerminal = () => {
+      const match = /[#&]terminal=([^&]+)/.exec(location.hash);
+      if (!match) return;
+      let addr = match[1];
+      try {
+        addr = decodeURIComponent(match[1]);
+      } catch {
+        // Ignore malformed percent-encoding.
+      }
+      history.replaceState(null, "", location.pathname + location.search);
+      if (addr) {
+        pendingTerminal.current = addr;
+        setSelected((prev) => (terminals[addr] ? addr : prev));
+      }
+    };
+    readHashTerminal();
+    window.addEventListener("hashchange", readHashTerminal);
+    return () => window.removeEventListener("hashchange", readHashTerminal);
+  }, [terminals]);
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; terminal?: string } | null;
+      if (data?.type === "herdr-open-terminal" && typeof data.terminal === "string" && data.terminal) {
+        const addr = data.terminal;
+        pendingTerminal.current = addr;
+        setPushOpen(false);
+        setSelected((prev) => (terminals[addr] ? addr : prev));
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+  }, [terminals]);
+
+  const loadPushState = useCallback(async () => {
+    try {
+      const [status, sub] = await Promise.all([getPushStatus(), getBrowserSubscription().catch(() => null)]);
+      setPushStatus(status);
+      setBrowserSubscribed(Boolean(sub && status.endpoints.includes(sub.endpoint)));
+    } catch {
+      // Non-fatal: push panel will retry when opened.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (phase === "app") {
+      void loadPushState();
+    } else {
+      setPushStatus(null);
+      setBrowserSubscribed(false);
+      setPushOpen(false);
+    }
+  }, [phase, loadPushState]);
+
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -192,6 +262,23 @@ export default function App() {
     let timer: number | null = null;
     let attempt = 0;
 
+    const sendVisibility = (ws: WebSocket | null, visible: boolean) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "visibility", visible }));
+        } catch {
+          // Ignore transient send errors while closing.
+        }
+      }
+    };
+
+    const onVisibility = () => sendVisibility(socket, document.visibilityState === "visible");
+    const onPageHide = () => sendVisibility(socket, false);
+    const onPageShow = () => sendVisibility(socket, document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+
     const connect = () => {
       if (disposed) return;
       let opened = false;
@@ -199,6 +286,7 @@ export default function App() {
       socket = ws;
       ws.onopen = () => {
         opened = true;
+        sendVisibility(ws, document.visibilityState === "visible");
       };
       ws.onmessage = (ev) => {
         let msg: Record<string, unknown>;
@@ -268,6 +356,9 @@ export default function App() {
     connect();
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       if (timer != null) window.clearTimeout(timer);
       socket?.close();
     };
@@ -303,6 +394,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const target = pendingTerminal.current;
+    if (target && terminals[target]) {
+      pendingTerminal.current = null;
+      setSelected(target);
+      return;
+    }
     if (selected && !terminals[selected]) setSelected(null);
   }, [selected, terminals]);
 
@@ -388,6 +485,22 @@ export default function App() {
             <span className="dot" />
             {connected ? "Live" : "Offline"}
           </span>
+          <button
+            type="button"
+            className={`icon-button ${pushStatus?.subscribed && browserSubscribed ? "bell-active" : ""}`}
+            onClick={() => {
+              setPushOpen(true);
+              void loadPushState();
+            }}
+            aria-label="Push notifications"
+            title={pushStatus?.subscribed && browserSubscribed ? "Notifications enabled" : "Configure push notifications"}
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            {pushStatus?.subscribed && browserSubscribed && <span className="bell-dot" />}
+          </button>
           <button className="icon-button" onClick={() => void refresh()} disabled={refreshing} aria-label="Refresh terminals">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={refreshing ? "spin" : ""}>
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
@@ -578,6 +691,17 @@ export default function App() {
           );
         })}
       </main>
+      <PushPanel
+        open={pushOpen}
+        status={pushStatus}
+        browserSubscribed={browserSubscribed}
+        publicUrl={me?.bridge.base_url}
+        onClose={() => setPushOpen(false)}
+        onUpdated={(next, subscribed) => {
+          setPushStatus(next);
+          setBrowserSubscribed(subscribed);
+        }}
+      />
     </div>
   );
 }

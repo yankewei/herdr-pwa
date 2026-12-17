@@ -146,7 +146,8 @@ Every `/api/*` route except `/api/health` and `/api/pair` requires the `hp_token
 - `POST /api/pair` accepts `{code, name?}`, sets the `HttpOnly` and `SameSite=Strict` cookie, and returns `{device}`. Codes work once, expire after 5 minutes, invalidate after 5 wrong guesses, and are rate-limited.
 - `GET /api/me` returns the paired device and bridge info.
 - `POST /api/rpc` accepts `{method, params}` and forwards allowed core methods (`terminal.*`, `templates.list`, `machine.list`, `server.status`).
-- `GET /api/events` opens a text WebSocket that sends `{type:"snapshot", seq, terminals}` followed by core event notifications. Reconnecting clients receive a fresh snapshot.
+- `GET /api/push/status`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`, `POST /api/push/prefs`, and `POST /api/push/test` manage per-device Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID) subscriptions and event filters (`blocked`, `done`, `error`, `finished`).
+- `GET /api/events` opens a text WebSocket that sends `{type:"snapshot", seq, terminals}` followed by core event notifications. Reconnecting clients receive a fresh snapshot, and clients report `{type:"visibility", visible}` so push notifications stay silent while the app is open in the foreground.
 - `GET /api/attach?terminal=...&cols=...&rows=...` opens a WebSocket that sends a text `{type:"ready", ...}` frame and then binary `[kind u8][payload]` frames matching `herdr-core` attach frames (`DATA`, `CREDIT`, `CLOSE`, `RESIZE`, `FOCUS`, `FACTS`, `SIZE_CONTROL`) without the channel prefix. The bridge maps those frames onto the framed channel of `herdr-core`.
 
 The bridge opens one core connection per RPC, one plain connection per event subscription, and one framed connection per attach stream.
@@ -188,21 +189,24 @@ Use an isolated `HC_SESSION` and scratch XDG directories for tests and manual ru
 crates/herdr-bridge/src/
   main.rs      CLI commands and pairing QR rendering
   config.rs    defaults, LAN IP detection, cloudflared ingress discovery, core socket lookup
-  state.rs     file-locked pairing codes, devices, and token persistence
+  state.rs     file-locked pairing codes, devices, VAPID keys, push subscriptions, and token persistence
   core.rs      plain RPC, event stream, and framed attach client
+  push.rs      Web Push (RFC 8291/8292) encryption, VAPID signing, delivery, and core event watcher
   server.rs    axum HTTP and WebSocket routes, auth, heartbeat, revocation, embedded PWA assets
   service.rs   health checks and background process lifecycle
 web/src/
-  App.tsx          pairing flow, terminal list, and event store
+  App.tsx          pairing flow, terminal list, event store, visibility sync, and notification deep links
+  PushPanel.tsx    Web Push toggle, per-event preferences, iOS/HTTPS guidance, and test push
   TerminalView.tsx xterm.js attach stream, touch scrolling, keybar, composer, and reconnect
-  api.ts / types.ts / styles.css
+  sw.ts            custom Workbox Service Worker with `push` and `notificationclick` handlers
+  api.ts / push.ts / types.ts / styles.css
 mods/herdr-pwa/    Herdr app mod for bridge control, QR switching, and device revocation
 ```
 
 ## Current limitations and roadmap
 
 - Unix (macOS and Linux) is tested. Windows named-pipe and detached service code is experimental.
-- The app does not send Web Push notifications for `blocked` or `done` events yet, though the event stream already updates the open app.
+- Web Push requires an HTTPS origin (and on iOS, installing the PWA via Share → Add to Home Screen). LAN `http://` connections still receive live updates while open.
 - The UI does not include file management, terminal creation, an observe-only toggle, or multi-device presence yet. The RPC allowlist already permits `terminal.run` for a future creation UI.
 - Herdr app mods cannot host web views, so the bridge serves the PWA and the mod controls pairing and bridge state from the desktop.
 

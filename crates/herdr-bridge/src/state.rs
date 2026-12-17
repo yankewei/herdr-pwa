@@ -1,6 +1,9 @@
 //! Pairing codes, paired devices and their persistent state.
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -9,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
 pub const MAX_PAIR_ATTEMPTS: u8 = 5;
+const MAX_SUBSCRIPTIONS_PER_DEVICE: usize = 4;
 const TOKEN_BYTES: usize = 32;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -58,6 +62,47 @@ pub struct Persisted {
     pub devices: Vec<Device>,
     #[serde(default)]
     pub pairing: Option<Pairing>,
+    #[serde(default)]
+    pub vapid: Option<VapidKeys>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VapidKeys {
+    /// Raw 32-byte P-256 private scalar, base64url without padding.
+    pub private_key: String,
+    /// Uncompressed 65-byte P-256 public key (0x04 || X || Y), base64url without padding.
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPrefs {
+    #[serde(default = "default_true")]
+    pub blocked: bool,
+    #[serde(default = "default_true")]
+    pub done: bool,
+    #[serde(default = "default_true")]
+    pub error: bool,
+    #[serde(default)]
+    pub finished: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PushPrefs {
+    fn default() -> Self {
+        PushPrefs { blocked: true, done: true, error: true, finished: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +112,17 @@ pub struct Device {
     pub token: String,
     pub created_ms: u64,
     pub last_seen_ms: u64,
+    #[serde(default)]
+    pub push_subscriptions: Vec<PushSubscription>,
+    #[serde(default)]
+    pub push_prefs: PushPrefs,
+}
+
+#[derive(Debug, Clone)]
+pub struct PushTarget {
+    pub device_id: String,
+    pub prefs: PushPrefs,
+    pub subscriptions: Vec<PushSubscription>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,7 +323,15 @@ pub fn pair_device(dir: &Path, code: &str, name: Option<&str>, now: u64) -> Resu
         .filter(|n| !n.is_empty())
         .map(|n| n.chars().take(64).collect::<String>())
         .unwrap_or_else(|| "Phone".into());
-    let device = Device { id: random_hex(8), name, token: random_hex(TOKEN_BYTES), created_ms: now, last_seen_ms: now };
+    let device = Device {
+        id: random_hex(8),
+        name,
+        token: random_hex(TOKEN_BYTES),
+        created_ms: now,
+        last_seen_ms: now,
+        push_subscriptions: Vec::new(),
+        push_prefs: PushPrefs::default(),
+    };
     state.devices.push(device.clone());
     state.pairing = None;
     save_unlocked(dir, &state)?;
@@ -321,6 +385,156 @@ pub fn revoke(dir: &Path, selector: &str) -> Result<Option<String>> {
     let removed = state.devices.remove(index);
     save_unlocked(dir, &state)?;
     Ok(Some(removed.id))
+}
+
+fn generate_vapid_keys() -> VapidKeys {
+    let secret = p256::SecretKey::random(&mut rand::thread_rng());
+    let public_point = secret.public_key().to_encoded_point(false);
+    VapidKeys {
+        private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()),
+        public_key: URL_SAFE_NO_PAD.encode(public_point.as_bytes()),
+    }
+}
+
+/// Return persisted VAPID keys, generating and saving a new P-256 keypair once if absent.
+pub fn ensure_vapid_keys(dir: &Path) -> Result<VapidKeys> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    if let Some(keys) = state.vapid.clone() {
+        return Ok(keys);
+    }
+    let keys = generate_vapid_keys();
+    state.vapid = Some(keys.clone());
+    save_unlocked(dir, &state)?;
+    Ok(keys)
+}
+
+pub fn decode_b64url(input: &str) -> Result<Vec<u8>> {
+    let trimmed = input.trim().trim_end_matches('=');
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .with_context(|| "invalid base64url encoding")
+}
+
+/// Validate a browser PushSubscription payload before persisting it.
+pub fn validate_push_subscription(sub: &PushSubscription) -> Result<()> {
+    let endpoint = sub.endpoint.trim();
+    if endpoint.len() > 2048 || !endpoint.starts_with("https://") {
+        bail!("push endpoint must be a valid https:// URL");
+    }
+    let p256dh = decode_b64url(&sub.p256dh).context("invalid p256dh key")?;
+    if p256dh.len() != 65 || p256dh[0] != 0x04 {
+        bail!("p256dh must be a 65-byte uncompressed P-256 public key");
+    }
+    p256::PublicKey::from_sec1_bytes(&p256dh)
+        .map_err(|_| anyhow::anyhow!("p256dh is not a valid P-256 curve point"))?;
+    let auth = decode_b64url(&sub.auth).context("invalid auth secret")?;
+    if auth.len() != 16 {
+        bail!("auth secret must be 16 bytes");
+    }
+    Ok(())
+}
+
+pub fn device_push_status(dir: &Path, device_id: &str) -> Result<Option<(Vec<PushSubscription>, PushPrefs)>> {
+    let state = load(dir)?;
+    Ok(state.devices.iter().find(|d| d.id == device_id).map(|d| (d.push_subscriptions.clone(), d.push_prefs)))
+}
+
+pub fn upsert_push_subscription(
+    dir: &Path,
+    device_id: &str,
+    mut sub: PushSubscription,
+    prefs: Option<PushPrefs>,
+) -> Result<Option<(Vec<PushSubscription>, PushPrefs)>> {
+    sub.endpoint = sub.endpoint.trim().to_string();
+    sub.p256dh = sub.p256dh.trim().trim_end_matches('=').to_string();
+    sub.auth = sub.auth.trim().trim_end_matches('=').to_string();
+    validate_push_subscription(&sub)?;
+    if sub.created_ms == 0 {
+        sub.created_ms = now_ms();
+    }
+
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let Some(device) = state.devices.iter_mut().find(|d| d.id == device_id) else {
+        return Ok(None);
+    };
+    if let Some(existing) = device.push_subscriptions.iter_mut().find(|s| s.endpoint == sub.endpoint) {
+        *existing = sub;
+    } else {
+        device.push_subscriptions.push(sub);
+        while device.push_subscriptions.len() > MAX_SUBSCRIPTIONS_PER_DEVICE {
+            device.push_subscriptions.remove(0);
+        }
+    }
+    if let Some(prefs) = prefs {
+        device.push_prefs = prefs;
+    }
+    let out = (device.push_subscriptions.clone(), device.push_prefs);
+    save_unlocked(dir, &state)?;
+    Ok(Some(out))
+}
+
+pub fn remove_push_subscription(
+    dir: &Path,
+    device_id: &str,
+    endpoint: Option<&str>,
+) -> Result<Option<(Vec<PushSubscription>, PushPrefs)>> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let Some(device) = state.devices.iter_mut().find(|d| d.id == device_id) else {
+        return Ok(None);
+    };
+    let before = device.push_subscriptions.len();
+    match endpoint.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(ep) => device.push_subscriptions.retain(|s| s.endpoint != ep),
+        None => device.push_subscriptions.clear(),
+    }
+    let out = (device.push_subscriptions.clone(), device.push_prefs);
+    if device.push_subscriptions.len() != before {
+        save_unlocked(dir, &state)?;
+    }
+    Ok(Some(out))
+}
+
+pub fn update_push_prefs(dir: &Path, device_id: &str, prefs: PushPrefs) -> Result<Option<PushPrefs>> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let Some(device) = state.devices.iter_mut().find(|d| d.id == device_id) else {
+        return Ok(None);
+    };
+    device.push_prefs = prefs;
+    save_unlocked(dir, &state)?;
+    Ok(Some(prefs))
+}
+
+pub fn all_push_targets(dir: &Path) -> Result<Vec<PushTarget>> {
+    let state = load(dir)?;
+    Ok(state
+        .devices
+        .into_iter()
+        .filter(|d| !d.push_subscriptions.is_empty())
+        .map(|d| PushTarget { device_id: d.id, prefs: d.push_prefs, subscriptions: d.push_subscriptions })
+        .collect())
+}
+
+pub fn prune_push_endpoints(dir: &Path, endpoints: &[String]) -> Result<usize> {
+    if endpoints.is_empty() {
+        return Ok(0);
+    }
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let mut removed = 0usize;
+    for device in &mut state.devices {
+        let before = device.push_subscriptions.len();
+        device.push_subscriptions.retain(|s| !endpoints.iter().any(|e| e == &s.endpoint));
+        removed += before.saturating_sub(device.push_subscriptions.len());
+    }
+    if removed > 0 {
+        save_unlocked(dir, &state)?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -403,6 +617,8 @@ mod tests {
                     token: random_hex(TOKEN_BYTES),
                     created_ms: 10,
                     last_seen_ms: 10,
+                    push_subscriptions: Vec::new(),
+                    push_prefs: PushPrefs::default(),
                 },
                 Device {
                     id: "abcd2222".into(),
@@ -410,15 +626,64 @@ mod tests {
                     token: random_hex(TOKEN_BYTES),
                     created_ms: 20,
                     last_seen_ms: 20,
+                    push_subscriptions: Vec::new(),
+                    push_prefs: PushPrefs::default(),
                 },
             ],
             pairing: None,
+            vapid: None,
         };
         save_unlocked(&dir, &state).unwrap();
         assert!(revoke(&dir, "ab").is_err());
         assert_eq!(load(&dir).unwrap().devices.len(), 2);
         assert_eq!(revoke(&dir, "abcd1").unwrap().as_deref(), Some("abcd1111"));
         assert_eq!(load(&dir).unwrap().devices.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vapid_keys_persist_and_push_subscriptions_work() {
+        let dir = temp_dir("push");
+        let k1 = ensure_vapid_keys(&dir).unwrap();
+        let k2 = ensure_vapid_keys(&dir).unwrap();
+        assert_eq!(k1, k2);
+        assert_eq!(decode_b64url(&k1.private_key).unwrap().len(), 32);
+        assert_eq!(decode_b64url(&k1.public_key).unwrap().len(), 65);
+
+        let pairing = current_or_new_pairing(&dir, true, 10).unwrap();
+        let device = pair_device(&dir, &pairing.code, Some("iPhone"), 10).unwrap().unwrap();
+        assert_eq!(device.push_prefs, PushPrefs { blocked: true, done: true, error: true, finished: false });
+
+        let ua = p256::SecretKey::random(&mut rand::thread_rng());
+        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let auth = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        let sub = PushSubscription {
+            endpoint: "https://web.push.apple.com/test-sub-1".into(),
+            p256dh,
+            auth,
+            created_ms: 100,
+        };
+        let (subs, prefs) = upsert_push_subscription(&dir, &device.id, sub.clone(), None).unwrap().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert!(prefs.blocked && prefs.done && prefs.error && !prefs.finished);
+
+        // Updating prefs persists cleanly.
+        let updated = update_push_prefs(&dir, &device.id, PushPrefs { finished: true, ..prefs }).unwrap().unwrap();
+        assert!(updated.finished);
+
+        // Targets include the subscribed device.
+        let targets = all_push_targets(&dir).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].device_id, device.id);
+
+        // Pruning stale endpoint removes it.
+        assert_eq!(prune_push_endpoints(&dir, std::slice::from_ref(&sub.endpoint)).unwrap(), 1);
+        assert!(all_push_targets(&dir).unwrap().is_empty());
+
+        // Invalid endpoint is rejected.
+        let bad = PushSubscription { endpoint: "http://insecure.example/push".into(), ..sub };
+        assert!(upsert_push_subscription(&dir, &device.id, bad, None).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,3 +20,7 @@
 # Target a specific herdr-core session or socket path.
 # session = "default"
 # core_socket = "/Users/you/.local/state/herdr-core/default/default.sock"
+
+# Optional VAPID contact/subject (`mailto:...` or `https://...`) for Web Push.
+# Defaults to public_url when HTTPS, otherwise a valid fallback mailto URI.
+# push_subject = "mailto:you@example.com"

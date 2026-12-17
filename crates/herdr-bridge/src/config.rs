@@ -25,6 +25,9 @@ pub struct Config {
     /// herdr-core session name.
     #[serde(default)]
     pub session: Option<String>,
+    /// Optional VAPID subject (`mailto:...` or `https://...`) for Web Push.
+    #[serde(default)]
+    pub push_subject: String,
 }
 
 fn default_listen() -> String {
@@ -39,6 +42,7 @@ impl Default for Config {
             lan_url: String::new(),
             core_socket: None,
             session: None,
+            push_subject: String::new(),
         }
     }
 }
@@ -126,6 +130,21 @@ impl Config {
     /// falling back to the public URL.
     pub fn preferred_url(&self) -> String {
         self.lan_url().unwrap_or_else(|| self.base_url())
+    }
+
+    /// VAPID `sub` claim (`mailto:...` or `https://...`) required by Web Push services
+    /// such as Apple Push Service (APNs), FCM, and Mozilla autopush.
+    pub fn vapid_subject(&self) -> String {
+        let explicit = self.push_subject.trim();
+        if explicit.starts_with("mailto:") || url_is_https(explicit) {
+            return explicit.to_string();
+        }
+        if let Some((url, _)) = self.resolved_public_url()
+            && url_is_https(&url)
+        {
+            return url;
+        }
+        "mailto:herdr-pwa@users.noreply.github.com".into()
     }
 
     /// The socket of the local herdr-core this bridge talks to.

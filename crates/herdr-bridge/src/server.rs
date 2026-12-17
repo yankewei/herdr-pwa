@@ -2,7 +2,8 @@
 
 use crate::config::{self, Config};
 use crate::core::{self, ApiError, Frame};
-use crate::state;
+use crate::push::{self, PushService, VisibilityTracker};
+use crate::state::{self, PushPrefs, PushSubscription};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -37,16 +38,24 @@ pub struct AppState {
     pub started: Instant,
     pub connections: Arc<AtomicUsize>,
     pub pair_attempts: Arc<Mutex<VecDeque<Instant>>>,
+    pub visibility: VisibilityTracker,
+    pub push: PushService,
 }
 
 impl AppState {
     pub fn new(config: Config, state_dir: PathBuf) -> Self {
+        let config = Arc::new(config);
+        let state_dir = Arc::new(state_dir);
+        let visibility = VisibilityTracker::default();
+        let push = PushService::new(config.clone(), state_dir.clone(), visibility.clone());
         AppState {
-            config: Arc::new(config),
-            state_dir: Arc::new(state_dir),
+            config,
+            state_dir,
             started: Instant::now(),
             connections: Arc::new(AtomicUsize::new(0)),
             pair_attempts: Arc::new(Mutex::new(VecDeque::new())),
+            visibility,
+            push,
         }
     }
 
@@ -78,6 +87,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pair", post(pair))
         .route("/api/me", get(me))
         .route("/api/rpc", post(rpc))
+        .route("/api/push/status", get(push_status))
+        .route("/api/push/subscribe", post(push_subscribe))
+        .route("/api/push/unsubscribe", post(push_unsubscribe))
+        .route("/api/push/prefs", post(push_prefs))
+        .route("/api/push/test", post(push_test))
         .route("/api/events", get(events_ws))
         .route("/api/attach", get(attach_ws))
         .fallback(static_asset)
@@ -246,6 +260,150 @@ async fn rpc(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<Rpc
     }
 }
 
+fn push_status_json(public_key: &str, subs: &[PushSubscription], prefs: PushPrefs) -> Value {
+    let endpoints: Vec<&str> = subs.iter().map(|s| s.endpoint.as_str()).collect();
+    json!({
+        "public_key": public_key,
+        "subscribed": !subs.is_empty(),
+        "endpoints": endpoints,
+        "prefs": prefs,
+    })
+}
+
+async fn push_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticate(&st, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let vapid = match st.push.ensure_vapid().await {
+        Ok(v) => v,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    };
+    let dir = st.state_dir.clone();
+    let id = device.id;
+    match tokio::task::spawn_blocking(move || state::device_push_status(&dir, &id)).await {
+        Ok(Ok(Some((subs, prefs)))) => Json(push_status_json(&vapid.public_key, &subs, prefs)).into_response(),
+        Ok(Ok(None)) => error_response(
+            StatusCode::UNAUTHORIZED,
+            ApiError::new("unauthorized", "this device is not paired or was revoked", "pair again from Herdr"),
+        ),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeRequest {
+    endpoint: String,
+    keys: PushSubscribeKeys,
+    #[serde(default)]
+    prefs: Option<PushPrefs>,
+}
+
+async fn push_subscribe(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PushSubscribeRequest>,
+) -> Response {
+    let device = match authenticate(&st, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let vapid = match st.push.ensure_vapid().await {
+        Ok(v) => v,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    };
+    let sub = PushSubscription {
+        endpoint: req.endpoint,
+        p256dh: req.keys.p256dh,
+        auth: req.keys.auth,
+        created_ms: state::now_ms(),
+    };
+    if let Err(err) = state::validate_push_subscription(&sub) {
+        return error_response(StatusCode::BAD_REQUEST, ApiError::new("invalid_params", err.to_string(), ""));
+    }
+    let dir = st.state_dir.clone();
+    let id = device.id;
+    let prefs = req.prefs;
+    match tokio::task::spawn_blocking(move || state::upsert_push_subscription(&dir, &id, sub, prefs)).await {
+        Ok(Ok(Some((subs, prefs)))) => Json(push_status_json(&vapid.public_key, &subs, prefs)).into_response(),
+        Ok(Ok(None)) => error_response(
+            StatusCode::UNAUTHORIZED,
+            ApiError::new("unauthorized", "this device is not paired or was revoked", "pair again from Herdr"),
+        ),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, ApiError::new("invalid_params", err.to_string(), "")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PushUnsubscribeRequest {
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+async fn push_unsubscribe(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<PushUnsubscribeRequest>>,
+) -> Response {
+    let device = match authenticate(&st, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let vapid = match st.push.ensure_vapid().await {
+        Ok(v) => v,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    };
+    let endpoint = body.and_then(|Json(req)| req.endpoint);
+    let dir = st.state_dir.clone();
+    let id = device.id;
+    match tokio::task::spawn_blocking(move || state::remove_push_subscription(&dir, &id, endpoint.as_deref())).await {
+        Ok(Ok(Some((subs, prefs)))) => Json(push_status_json(&vapid.public_key, &subs, prefs)).into_response(),
+        Ok(Ok(None)) => error_response(
+            StatusCode::UNAUTHORIZED,
+            ApiError::new("unauthorized", "this device is not paired or was revoked", "pair again from Herdr"),
+        ),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    }
+}
+
+async fn push_prefs(State(st): State<AppState>, headers: HeaderMap, Json(prefs): Json<PushPrefs>) -> Response {
+    let device = match authenticate(&st, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let dir = st.state_dir.clone();
+    let id = device.id;
+    match tokio::task::spawn_blocking(move || state::update_push_prefs(&dir, &id, prefs)).await {
+        Ok(Ok(Some(prefs))) => Json(json!({ "prefs": prefs })).into_response(),
+        Ok(Ok(None)) => error_response(
+            StatusCode::UNAUTHORIZED,
+            ApiError::new("unauthorized", "this device is not paired or was revoked", "pair again from Herdr"),
+        ),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),
+    }
+}
+
+async fn push_test(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticate(&st, &headers).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    match st.push.send_test(&device.id).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, ApiError::internal(err.to_string())),
+    }
+}
+
 struct ConnectionGuard(Arc<AtomicUsize>);
 
 impl ConnectionGuard {
@@ -295,6 +453,7 @@ async fn events_ws(State(st): State<AppState>, headers: HeaderMap, ws: WebSocket
 }
 
 async fn run_events(socket: WebSocket, st: AppState, device_id: String) {
+    let visibility_guard = st.visibility.register(&device_id, true);
     let (result, mut reader) = match core::subscribe_events(&st.config, json!({})).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -359,6 +518,14 @@ async fn run_events(socket: WebSocket, st: AppState, device_id: String) {
             },
             msg = ws_rx.next() => match msg {
                 None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text)
+                        && value.get("type").and_then(Value::as_str) == Some("visibility")
+                        && let Some(visible) = value.get("visible").and_then(Value::as_bool)
+                    {
+                        visibility_guard.set_visible(visible);
+                    }
+                }
                 Some(Ok(_)) => {}
             }
         }
@@ -554,7 +721,11 @@ async fn static_asset(uri: Uri) -> Response {
         None => return error_response(StatusCode::NOT_FOUND, ApiError::new("not_found", "file not found", "")),
     };
     let mime = content_type(served);
-    let cache = if served.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    let cache = if served.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store, no-cache, must-revalidate"
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
@@ -587,7 +758,12 @@ pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let lan_url = config.lan_url();
     let public_url = config.resolved_public_url();
-    let app = router(AppState::new(config, state_dir));
+    let app_state = AppState::new(config, state_dir);
+    if let Err(err) = app_state.push.ensure_vapid().await {
+        eprintln!("herdr-bridge: failed to initialize VAPID keys: {err:#}");
+    }
+    let watcher_task = tokio::spawn(push::run_watcher(app_state.push.clone()));
+    let app = router(app_state);
     println!("herdr-bridge listening on http://{addr}");
     if let Some(lan) = lan_url {
         println!("LAN URL: {lan}");
@@ -595,7 +771,9 @@ pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
     if let Some((url, source)) = public_url {
         println!("public URL: {url} ({source})");
     }
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    let serve_result = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await;
+    watcher_task.abort();
+    serve_result?;
     Ok(())
 }
 
@@ -710,6 +888,60 @@ mod tests {
         let (status, _, _) =
             http_request(addr, "GET /api/nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 404);
+
+        // Push status, subscribe, prefs, and unsubscribe work for authenticated device.
+        let req = format!(
+            "GET /api/push/status HTTP/1.1\r\nHost: 192.168.1.10:8787\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, _, body) = http_request(addr, &req).await;
+        assert_eq!(status, 200);
+        let push_status_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(push_status_val["subscribed"], Value::Bool(false));
+        assert!(push_status_val["public_key"].as_str().is_some_and(|s| s.len() > 80));
+
+        use base64::Engine;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let ua = p256::SecretKey::random(&mut rand::thread_rng());
+        let p256dh =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([3u8; 16]);
+        let sub_body = json!({
+            "endpoint": "https://web.push.apple.com/mock-endpoint",
+            "keys": { "p256dh": p256dh, "auth": auth },
+        })
+        .to_string();
+        let req = format!(
+            "POST /api/push/subscribe HTTP/1.1\r\nHost: 192.168.1.10:8787\r\nCookie: {cookie_pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sub_body.len(),
+            sub_body
+        );
+        let (status, _, body) = http_request(addr, &req).await;
+        assert_eq!(status, 200);
+        let sub_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sub_val["subscribed"], Value::Bool(true));
+
+        let prefs_body = json!({"blocked": true, "done": false, "error": true, "finished": true}).to_string();
+        let req = format!(
+            "POST /api/push/prefs HTTP/1.1\r\nHost: 192.168.1.10:8787\r\nCookie: {cookie_pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            prefs_body.len(),
+            prefs_body
+        );
+        let (status, _, body) = http_request(addr, &req).await;
+        assert_eq!(status, 200);
+        let prefs_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(prefs_val["prefs"]["done"], Value::Bool(false));
+        assert_eq!(prefs_val["prefs"]["finished"], Value::Bool(true));
+
+        let unsub_body = json!({"endpoint": "https://web.push.apple.com/mock-endpoint"}).to_string();
+        let req = format!(
+            "POST /api/push/unsubscribe HTTP/1.1\r\nHost: 192.168.1.10:8787\r\nCookie: {cookie_pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            unsub_body.len(),
+            unsub_body
+        );
+        let (status, _, body) = http_request(addr, &req).await;
+        assert_eq!(status, 200);
+        let unsub_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(unsub_val["subscribed"], Value::Bool(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

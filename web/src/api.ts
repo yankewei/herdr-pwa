@@ -1,4 +1,4 @@
-import type { ApiErrorBody, MeResponse } from "./types";
+import type { ApiErrorBody, MeResponse, PushPrefs, PushStatusResponse, PushTestResponse } from "./types";
 
 export class ApiError extends Error {
   kind: string;
@@ -70,6 +70,68 @@ export async function rpc<T = unknown>(method: string, params: Record<string, un
 export function wsUrl(path: string): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
   return `${scheme}//${location.host}${path}`;
+}
+
+export async function getPushStatus(): Promise<PushStatusResponse> {
+  const res = await fetch("/api/push/status", { credentials: "same-origin" });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as PushStatusResponse;
+}
+
+export async function subscribePushApi(
+  endpoint: string,
+  keys: { p256dh: string; auth: string },
+  prefs?: PushPrefs,
+): Promise<PushStatusResponse> {
+  const res = await fetch("/api/push/subscribe", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(prefs ? { endpoint, keys, prefs } : { endpoint, keys }),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as PushStatusResponse;
+}
+
+export async function unsubscribePushApi(endpoint?: string): Promise<PushStatusResponse> {
+  const res = await fetch("/api/push/unsubscribe", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(endpoint ? { endpoint } : {}),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as PushStatusResponse;
+}
+
+export async function updatePushPrefsApi(prefs: PushPrefs): Promise<{ prefs: PushPrefs }> {
+  const res = await fetch("/api/push/prefs", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(prefs),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as { prefs: PushPrefs };
+}
+
+export async function sendTestPushApi(): Promise<PushTestResponse> {
+  const res = await fetch("/api/push/test", {
+    method: "POST",
+    credentials: "same-origin",
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as PushTestResponse;
 }
 
 export function describeError(err: unknown): string {
