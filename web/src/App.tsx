@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import AgentIcon from "./AgentIcon";
 import { describeError, getMe, pairDevice, rpc, wsUrl } from "./api";
+import { groupTerminalsByProject, projectAvatar, projectToneIndex, visibleLabels } from "./grouping";
 import TerminalView from "./TerminalView";
 import { statusBadge, terminalSubtitle, terminalTitle, type EventParams, type MeResponse, type TerminalRecord } from "./types";
 
@@ -95,14 +97,6 @@ function bridgeHost(baseUrl: string): string {
   }
 }
 
-function sortedTerminals(map: Record<string, TerminalRecord>): TerminalRecord[] {
-  return Object.values(map).sort((a, b) => {
-    const live = Number(b.state === "live") - Number(a.state === "live");
-    if (live !== 0) return live;
-    return a.address.localeCompare(b.address, undefined, { numeric: true });
-  });
-}
-
 export default function App() {
   const [phase, setPhase] = useState<"boot" | "pair" | "app">("boot");
   const [me, setMe] = useState<MeResponse | null>(null);
@@ -114,6 +108,8 @@ export default function App() {
   const [code, setCode] = useState("");
   const [pairing, setPairing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [filter, setFilter] = useState<"all" | "live">("all");
+  const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
   const pairAttempted = useRef(false);
 
   const loadMe = useCallback(async () => {
@@ -292,10 +288,19 @@ export default function App() {
     }
   };
 
-  const list = useMemo(() => sortedTerminals(terminals), [terminals]);
+  const allList = useMemo(() => Object.values(terminals), [terminals]);
+  const groups = useMemo(
+    () => groupTerminalsByProject(terminals, { liveOnly: filter === "live" }),
+    [terminals, filter],
+  );
   const current = selected ? terminals[selected] : undefined;
-  const liveCount = list.filter((t) => t.state === "live").length;
-  const blockedCount = list.filter((t) => statusBadge(t).tone === "blocked").length;
+  const liveCount = useMemo(() => allList.filter((t) => t.state === "live").length, [allList]);
+  const finishedCount = allList.length - liveCount;
+  const blockedCount = useMemo(() => allList.filter((t) => statusBadge(t).tone === "blocked").length, [allList]);
+
+  const toggleGroup = useCallback((key: string, currentlyCollapsed: boolean) => {
+    setCollapsedOverrides((prev) => ({ ...prev, [key]: !currentlyCollapsed }));
+  }, []);
 
   useEffect(() => {
     if (selected && !terminals[selected]) setSelected(null);
@@ -399,13 +404,39 @@ export default function App() {
           </div>
         )}
         <div className="summary-row">
-          <span>
-            {liveCount} live {blockedCount > 0 ? `· ${blockedCount} need${blockedCount === 1 ? "s" : ""} you` : ""}
-          </span>
-          <span className="muted small">on your machine and connected machines</span>
+          <div className="summary-stats">
+            <span>
+              {groups.length} {groups.length === 1 ? "project" : "projects"} · {liveCount} live
+            </span>
+            {blockedCount > 0 && (
+              <span className="summary-blocked">
+                · {blockedCount} need{blockedCount === 1 ? "s" : ""} you
+              </span>
+            )}
+          </div>
+          {finishedCount > 0 ? (
+            <div className="filter-pills" role="group" aria-label="Filter terminals">
+              <button
+                type="button"
+                className={`filter-pill ${filter === "live" ? "active" : ""}`}
+                onClick={() => setFilter("live")}
+              >
+                Live ({liveCount})
+              </button>
+              <button
+                type="button"
+                className={`filter-pill ${filter === "all" ? "active" : ""}`}
+                onClick={() => setFilter("all")}
+              >
+                All ({allList.length})
+              </button>
+            </div>
+          ) : (
+            <span className="muted small">grouped by project</span>
+          )}
         </div>
 
-        {list.length === 0 && !listError && (
+        {allList.length === 0 && !listError && (
           <div className="empty-state">
             <div className="empty-icon">›_</div>
             <h2>No terminals yet</h2>
@@ -417,36 +448,133 @@ export default function App() {
           </div>
         )}
 
-        {list.map((t) => {
-          const badge = statusBadge(t);
-          const subtitle = terminalSubtitle(t);
-          const labels = Object.entries(t.labels ?? {}).slice(0, 3);
-          return (
-            <button key={t.address} className={`terminal-card ${t.state === "finished" ? "finished" : ""}`} onClick={() => setSelected(t.address)}>
-              <div className="card-top">
-                <div className="card-title-row">
-                  <span className="card-title">{terminalTitle(t)}</span>
-                  <span className="card-address">{t.address}</span>
-                </div>
-                <span className={`badge ${badge.tone}`}>
-                  {badge.tone === "working" && <span className="pulse" />}
-                  {badge.word}
-                </span>
-              </div>
-              {subtitle && <div className="card-subtitle">{subtitle}</div>}
-              <div className="card-meta">
-                {t.status?.app && <span className="chip">{t.status.app}</span>}
-                {t.template && <span className="chip">{t.template}</span>}
-                {t.keep && <span className="chip">keep</span>}
-                {labels.map(([k, v]) => (
-                  <span className="chip" key={k}>
-                    {k}
-                    {v ? `=${v}` : ""}
-                  </span>
-                ))}
-                {t.foreground?.cwd && <span className="card-cwd">{t.foreground.cwd}</span>}
-              </div>
+        {allList.length > 0 && groups.length === 0 && filter === "live" && (
+          <div className="empty-state">
+            <div className="empty-icon">›_</div>
+            <h2>No live terminals</h2>
+            <p className="muted">
+              {finishedCount} finished {finishedCount === 1 ? "terminal is" : "terminals are"} hidden.
+            </p>
+            <button type="button" className="ghost empty-action" onClick={() => setFilter("all")}>
+              Show all ({allList.length})
             </button>
+          </div>
+        )}
+
+        {groups.map((group) => {
+          const isFinishedOnly = group.liveCount === 0;
+          const defaultCollapsed = isFinishedOnly && liveCount > 0;
+          const collapsed = collapsedOverrides[group.key] ?? defaultCollapsed;
+          const toneIndex = projectToneIndex(group.name);
+          const countLabel =
+            group.liveCount > 0
+              ? group.finishedCount > 0 && filter === "all"
+                ? `${group.liveCount} live · ${group.finishedCount} done`
+                : `${group.liveCount} live`
+              : `${group.finishedCount} finished`;
+
+          return (
+            <section
+              key={group.key}
+              className={`project-group ${isFinishedOnly ? "finished-only" : ""} ${collapsed ? "collapsed" : ""}`}
+            >
+              <button
+                type="button"
+                className="project-header"
+                aria-expanded={!collapsed}
+                onClick={() => toggleGroup(group.key, collapsed)}
+              >
+                <span className={`project-avatar tone-${toneIndex}`} aria-hidden="true">
+                  {projectAvatar(group.name)}
+                </span>
+                <div className="project-info">
+                  <div className="project-title-line">
+                    <span className="project-name">{group.name}</span>
+                    {group.machine && <span className="machine-pill">{group.machine}</span>}
+                  </div>
+                  {group.path && <div className="project-path">{group.path}</div>}
+                </div>
+                <div className="project-right">
+                  {group.blockedCount > 0 && (
+                    <span className="project-blocked-pill">
+                      {group.blockedCount} need{group.blockedCount === 1 ? "s" : ""} you
+                    </span>
+                  )}
+                  {group.blockedCount === 0 && group.workingCount > 0 && (
+                    <span className="project-working-dot" title={`${group.workingCount} working`} />
+                  )}
+                  <span className="project-count">{countLabel}</span>
+                  <svg
+                    className={`project-chevron ${collapsed ? "collapsed" : ""}`}
+                    viewBox="0 0 20 20"
+                    width="16"
+                    height="16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M5 7.5L10 12.5L15 7.5" />
+                  </svg>
+                </div>
+              </button>
+
+              {!collapsed && (
+                <div className="project-terminals">
+                  {group.terminals.map(({ terminal: t, tab, cwdHint }) => {
+                    const badge = statusBadge(t);
+                    const subtitle = terminalSubtitle(t);
+                    const labels = visibleLabels(t, group.name).slice(0, 3);
+                    const showTabChip = Boolean(tab && (group.hasMultipleTabs || !/^\d+$/.test(tab)));
+                    const tabLabel = tab && /^\d+$/.test(tab) ? `tab ${tab}` : tab;
+                    const hasMeta = Boolean(
+                      t.status?.app || t.template || showTabChip || t.keep || labels.length > 0 || cwdHint,
+                    );
+
+                    return (
+                      <button
+                        type="button"
+                        key={t.address}
+                        className={`terminal-row ${t.state === "finished" ? "finished" : ""}`}
+                        onClick={() => setSelected(t.address)}
+                      >
+                        <AgentIcon terminal={t} size="md" />
+                        <div className="terminal-row-body">
+                          <div className="card-top">
+                            <div className="card-title-row">
+                              <span className="card-title">{terminalTitle(t)}</span>
+                              <span className="card-address">{t.address}</span>
+                            </div>
+                            <span className={`badge ${badge.tone}`}>
+                              {badge.tone === "working" && <span className="pulse" />}
+                              {badge.word}
+                            </span>
+                          </div>
+                          {subtitle && <div className="card-subtitle">{subtitle}</div>}
+                          {hasMeta && (
+                            <div className="card-meta">
+                              {t.status?.app && <span className="chip">{t.status.app}</span>}
+                              {t.template && <span className="chip">{t.template}</span>}
+                              {showTabChip && tabLabel && <span className="chip chip-muted">{tabLabel}</span>}
+                              {t.keep && <span className="chip chip-muted">keep</span>}
+                              {labels.map(([k, v]) => (
+                                <span className="chip" key={k}>
+                                  {k}
+                                  {v ? `=${v}` : ""}
+                                </span>
+                              ))}
+                              {cwdHint && <span className="card-cwd">{cwdHint}</span>}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           );
         })}
       </main>

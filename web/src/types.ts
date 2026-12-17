@@ -115,6 +115,8 @@ export function terminalTitle(t: TerminalRecord): string {
 }
 
 export function terminalSubtitle(t: TerminalRecord): string {
+  const statusMsg = effectiveStatus(t)?.msg?.trim();
+  if (statusMsg) return statusMsg;
   if (t.name && t.title) return t.title;
   const fg = t.foreground?.name;
   if (fg) return fg;
