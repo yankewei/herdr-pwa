@@ -1,6 +1,20 @@
-# herdr-pwa
+<p align="center">
+  <img src="web/public/favicon.svg" alt="Herdr PWA icon" width="112" height="112" />
+</p>
 
-herdr-pwa is a phone PWA for [herdr-core](https://github.com/herdrdev/herdr-core) with a companion [Herdr app](https://github.com/herdrdev/herdr-app) mod that handles pairing and bridge control.
+<h1 align="center">herdr-pwa</h1>
+
+<p align="center">
+  A phone PWA for <a href="https://github.com/herdrdev/herdr-core">herdr-core</a> with a companion
+  <a href="https://github.com/herdrdev/herdr-app">Herdr app</a> mod that handles pairing and bridge control.
+</p>
+
+<p align="center">
+  <a href="#quick-start-one-line">Quick start</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#self-hosting-the-cloudflare-worker-relay">Self-hosting</a> ·
+  <a href="#http-and-websocket-api">API</a>
+</p>
 
 ```text
 Phone PWA (installable, xterm.js, Web Push)
