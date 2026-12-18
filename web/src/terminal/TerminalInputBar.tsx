@@ -1,0 +1,271 @@
+import { haptic, saveWakeLockPref } from "../native";
+import { SPECIAL_KEYS } from "./protocol";
+
+interface TerminalInputBarProps {
+  observeOnly: boolean;
+  wakeLockSupported: boolean;
+  keepAwake: boolean;
+  wakeLockActive: boolean;
+  keyboardOpen: boolean;
+  composer: string;
+  sending: boolean;
+  uploading: boolean;
+  composerInputRef: React.RefObject<HTMLTextAreaElement | null>;
+  fileInputRef: React.RefObject<HTMLInputElement | null>;
+  onUnlockObserve: () => void;
+  onSendBytes: (bytes: string) => void;
+  onToggleKeepAwake: (next: boolean) => void;
+  onToggleKeyboard: () => void;
+  onComposerChange: (value: string) => void;
+  onComposerPaste: (event: React.ClipboardEvent<HTMLTextAreaElement>) => void;
+  onFileChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
+  onSubmitText: (event: React.FormEvent) => void;
+  onTouchStart: (event: React.TouchEvent) => void;
+  onTouchMove: (event: React.TouchEvent) => void;
+  onTouchEnd: () => void;
+}
+
+export default function TerminalInputBar({
+  observeOnly,
+  wakeLockSupported,
+  keepAwake,
+  wakeLockActive,
+  keyboardOpen,
+  composer,
+  sending,
+  uploading,
+  composerInputRef,
+  fileInputRef,
+  onUnlockObserve,
+  onSendBytes,
+  onToggleKeepAwake,
+  onToggleKeyboard,
+  onComposerChange,
+  onComposerPaste,
+  onFileChange,
+  onSubmitText,
+  onTouchStart,
+  onTouchMove,
+  onTouchEnd,
+}: TerminalInputBarProps) {
+  if (observeOnly) {
+    return (
+      <div className="observe-bar" role="status">
+        <span className="observe-label">
+          <svg
+            viewBox="0 0 24 24"
+            width="15"
+            height="15"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z" />
+            <circle cx="12" cy="12" r="2.8" />
+          </svg>
+          <span>Observe only · input locked</span>
+        </span>
+        <button type="button" className="observe-unlock" onClick={onUnlockObserve}>
+          Unlock
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div
+        className="keybar-bar"
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchEnd}
+      >
+        <div className="keybar" aria-label="Terminal keys">
+          {SPECIAL_KEYS.map((key) => (
+            <button
+              key={key.label}
+              type="button"
+              className="key-button"
+              onPointerDown={(e) => e.preventDefault()}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                haptic(5);
+                onSendBytes(key.bytes);
+              }}
+            >
+              {key.label}
+            </button>
+          ))}
+          {wakeLockSupported && (
+            <button
+              type="button"
+              className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
+              aria-pressed={keepAwake}
+              aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
+              title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
+              onPointerDown={(e) => e.preventDefault()}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                haptic(6);
+                const next = !keepAwake;
+                onToggleKeepAwake(next);
+                saveWakeLockPref(next);
+              }}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span>Awake</span>
+            </button>
+          )}
+        </div>
+        <div className="keybar-pinned">
+          <button
+            type="button"
+            className={`key-button key-kbd ${keyboardOpen ? "active" : ""}`}
+            aria-label={keyboardOpen ? "Hide keyboard" : "Open terminal keyboard"}
+            title={keyboardOpen ? "Hide keyboard" : "Type directly into terminal"}
+            onPointerDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+            onMouseDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+            onClick={onToggleKeyboard}
+          >
+            {keyboardOpen ? (
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="2.5" y="4" width="19" height="11" rx="2" />
+                <path d="M6 8h.01M9.5 8h.01M13 8h.01M16.5 8h.01M7.5 11.5h9" />
+                <path d="M9 18.5l3 3 3-3" />
+              </svg>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="2.5" y="5.5" width="19" height="13" rx="2.2" />
+                <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 15h5" />
+              </svg>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <form
+        className="composer"
+        onSubmit={onSubmitText}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchEnd}
+      >
+        <input ref={fileInputRef} type="file" accept="image/*,*/*" className="sr-only" onChange={onFileChange} />
+        <button
+          type="button"
+          className={`attach-button ${uploading ? "uploading" : ""}`}
+          aria-label="Send photo or file to terminal"
+          title="Send photo or file to terminal"
+          disabled={uploading || sending}
+          onClick={() => {
+            haptic(5);
+            fileInputRef.current?.click();
+          }}
+        >
+          {uploading ? (
+            <span className="term-spinner" aria-hidden="true" />
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              width="19"
+              height="19"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 1 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" />
+            </svg>
+          )}
+        </button>
+        <textarea
+          ref={composerInputRef}
+          value={composer}
+          onChange={(e) => onComposerChange(e.target.value)}
+          onPaste={onComposerPaste}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              e.currentTarget.form?.requestSubmit();
+            }
+          }}
+          placeholder={uploading ? "Uploading file…" : "Message or command…"}
+          aria-label="Send text to terminal"
+          rows={1}
+          autoCapitalize="off"
+          autoCorrect="off"
+          autoComplete="off"
+          enterKeyHint="enter"
+          spellCheck={false}
+          disabled={sending}
+        />
+        <button
+          className="send-button"
+          type="submit"
+          aria-label="Send"
+          title="Send (⌘/Ctrl+Enter)"
+          disabled={sending || uploading || !composer.trim()}
+        >
+          {sending ? (
+            <span className="send-spinner" aria-hidden="true" />
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 19V5" />
+              <path d="M5 12l7-7 7 7" />
+            </svg>
+          )}
+        </button>
+      </form>
+    </>
+  );
+}

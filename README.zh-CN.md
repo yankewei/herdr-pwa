@@ -149,6 +149,7 @@ herdr-bridge revoke <id-or-prefix>
 - **移动端输入** — 特殊按键（Esc、Tab、Ctrl+C、Ctrl+D、方向键、PgUp、PgDn、Enter）、基于 `terminal.send` 的输入框、中断/终止操作，以及 iOS visual viewport 键盘适配。
 - **Herdr app mod** — 在命令面板添加 `Herdr PWA`，提供桥接状态、启动/停止、Wi-Fi 和 HTTPS 二维码切换、链接复制、已配对设备列表和吊销。
 - **PWA** — 通过 HTTPS 安装，带 service worker、standalone 显示、白色浅色主题和安全区适配。
+- **路由** — 使用真实页面 URL（`/`、`/pair`、`/push`、`/terminal/<pane-id>`），支持书签、分享和刷新恢复。没有对应 Herdr pane 的无头终端会在 URL 中回退为 terminal address。
 
 ## 参考
 
@@ -212,6 +213,7 @@ crates/herdr-bridge/src/
   setup.rs     内嵌 Herdr mod 安装器与 macOS launchd / Linux systemd 自启动
 web/src/
   App.tsx            配对流程、终端列表、事件存储、可见性同步与通知深链
+  app/router.ts      深链使用的 URL 路由与 pane id <-> terminal address 映射
   PushPanel.tsx      Web Push 开关、按事件偏好、iOS/HTTPS 引导与测试推送
   SpacePaneSheet.tsx Herdr space/pane 创建、无头 terminal.run、模板与机器选择
   TerminalView.tsx   xterm.js attach 流、搜索、仅观察模式、照片/文件上传、下一个 blocked 切换

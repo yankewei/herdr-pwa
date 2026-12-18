@@ -134,10 +134,10 @@ async fn run() -> Result<()> {
                 state::current_or_new_pairing(&state_dir, new_code, now)?
             };
             let public_base = config.base_url();
-            let public_link = format!("{public_base}/#pair={}", pairing.code);
-            let lan_link = config.lan_url().map(|base| format!("{base}/#pair={}", pairing.code));
+            let public_link = format!("{public_base}/pair?code={}", pairing.code);
+            let lan_link = config.lan_url().map(|base| format!("{base}/pair?code={}", pairing.code));
             let preferred_base = if public { public_base } else { config.preferred_url() };
-            let preferred = format!("{preferred_base}/#pair={}", pairing.code);
+            let preferred = format!("{preferred_base}/pair?code={}", pairing.code);
             let variant = if public { "public" } else { "lan" };
             let qr_path = render_qr(&preferred, &pairing.code, variant, qr_dir.as_deref().unwrap_or(&state_dir))?;
             let view = state::PairingView {

@@ -95,7 +95,7 @@ self.addEventListener("push", (event) => {
   const title = payload.title?.trim() || "Herdr";
   const body = payload.body?.trim() || "Terminal update";
   const tag = payload.tag?.trim() || (payload.terminal ? `herdr:${payload.terminal}` : "herdr");
-  const url = payload.url?.trim() || (payload.terminal ? `/#terminal=${encodeURIComponent(payload.terminal)}` : "/");
+  const url = payload.url?.trim() || (payload.terminal ? `/terminal/${encodeURIComponent(payload.terminal)}` : "/");
 
   // Always show a visible notification; iOS Safari revokes subscriptions after silent pushes.
   const options: NotificationOptions & { renotify?: boolean } = {
@@ -167,7 +167,7 @@ self.addEventListener("notificationclick", (event) => {
     typeof data.url === "string" && data.url.startsWith("/")
       ? data.url
       : terminal
-        ? `/#terminal=${encodeURIComponent(terminal)}`
+        ? `/terminal/${encodeURIComponent(terminal)}`
         : "/";
 
   event.waitUntil(

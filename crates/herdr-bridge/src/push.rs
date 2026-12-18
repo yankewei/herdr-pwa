@@ -718,7 +718,7 @@ fn classify_status_transition(
     let prev_state = prev.map(|s| s.state.as_str());
     let name = terminal.display_title();
     let tag = format!("herdr:{}", terminal.address);
-    let url = format!("/#terminal={}", url_encode_component(&terminal.address));
+    let url = format!("/terminal/{}", url_encode_component(&terminal.address));
 
     match next.state.as_str() {
         "blocked" => {
@@ -824,7 +824,7 @@ fn build_finished_notification(terminal: &TerminalState) -> PushNotification {
         terminal: Some(terminal.address.clone()),
         kind: PushEventKind::Finished.as_str(),
         tag: format!("herdr:{}", terminal.address),
-        url: format!("/#terminal={}", url_encode_component(&terminal.address)),
+        url: format!("/terminal/{}", url_encode_component(&terminal.address)),
         badge: None,
     }
 }
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(kind, PushEventKind::Blocked);
         assert_eq!(notif.title, "claude-code · Needs approval");
         assert_eq!(notif.body, "Run npm test?");
-        assert_eq!(notif.url, "/#terminal=t1");
+        assert_eq!(notif.url, "/terminal/t1");
         assert_eq!(notif.badge, Some(1));
 
         // Identical blocked event does not re-trigger.

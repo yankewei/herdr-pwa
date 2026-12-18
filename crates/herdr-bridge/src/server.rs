@@ -785,9 +785,11 @@ async fn static_asset(uri: Uri) -> Response {
         return error_response(StatusCode::NOT_FOUND, ApiError::new("not_found", "unknown API route", ""));
     }
     let candidate = if path.is_empty() { "index.html".to_string() } else { path.to_string() };
+    // Client-side routes may contain dots (e.g. `/terminal/pane.1`), so match them explicitly.
+    let is_app_route = path.is_empty() || path == "pair" || path == "push" || path.starts_with("terminal/");
     let (served, file) = match Assets::get(&candidate) {
         Some(file) => (candidate.as_str(), file),
-        None if !candidate.contains('.') => match Assets::get("index.html") {
+        None if is_app_route || !candidate.contains('.') => match Assets::get("index.html") {
             Some(file) => ("index.html", file),
             None => return error_response(StatusCode::NOT_FOUND, ApiError::new("not_found", "file not found", "")),
         },

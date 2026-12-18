@@ -1,5 +1,6 @@
 target/
 .cloudflare/
+.wrangler/
 web/node_modules/
 web/dist/
 worker/node_modules/

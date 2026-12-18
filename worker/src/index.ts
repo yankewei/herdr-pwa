@@ -1,5 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
 import { renderInstallScript } from "./installer";
+import {
+  BRIDGE_COOKIE,
+  BRIDGE_ID_RE,
+  PING_TEXT,
+  PONG_TEXT,
+  base64ToBytes,
+  bytesToBase64,
+  decodeBinaryFrame,
+  deriveBridgeId,
+  encodeBinaryFrame,
+  hashPairCode,
+  isValidCloseCode,
+  normalizePairCode,
+  readBridgeId,
+  readCookie,
+} from "./protocol";
 
 export interface Env {
   ASSETS: Fetcher;
@@ -13,10 +29,6 @@ const MAX_WS_PAYLOAD_BYTES = 512 * 1024; // 512 KiB
 const MAX_CLIENT_SOCKETS = 16;
 const HTTP_TIMEOUT_MS = 60_000;
 const MAX_PAIR_TTL_MS = 10 * 60 * 1000;
-const BRIDGE_COOKIE = "hp_bridge";
-const BRIDGE_ID_RE = /^[A-Za-z0-9_-]{16,32}$/;
-const PING_TEXT = "__herdr_ping__";
-const PONG_TEXT = "__herdr_pong__";
 
 const FORWARD_REQUEST_HEADERS = [
   "accept",
@@ -28,97 +40,8 @@ const FORWARD_REQUEST_HEADERS = [
   "x-forwarded-proto",
 ];
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
 function apiError(status: number, kind: string, message: string, hint = ""): Response {
   return Response.json({ error: { kind, message, hint } }, { status });
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  if (!b64) return new Uint8Array(0);
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) {
-    out += b.toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-async function sha256Bytes(input: string): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
-  return new Uint8Array(digest);
-}
-
-/**
- * Deterministically derives a bridge ID from the bridge's secret.
- * Eliminates registration tables and prevents bridge ID squatting.
- */
-async function deriveBridgeId(secret: string): Promise<string> {
-  const digest = await sha256Bytes(`herdr-bridge-v1:${secret}`);
-  return bytesToBase64Url(digest.subarray(0, 16));
-}
-
-function normalizePairCode(input: string): string {
-  return input.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-}
-
-async function hashPairCode(normalizedCode: string): Promise<string> {
-  const digest = await sha256Bytes(`herdr-pair-v1:${normalizedCode}`);
-  return bytesToHex(digest);
-}
-
-function readCookie(request: Request, name: string): string | null {
-  const raw = request.headers.get("cookie");
-  if (!raw) return null;
-  const prefix = `${name}=`;
-  for (const part of raw.split(";")) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(prefix)) {
-      const value = trimmed.slice(prefix.length).trim();
-      if (value) return value;
-    }
-  }
-  return null;
-}
-
-function readBridgeId(request: Request, url: URL): string | null {
-  const candidate =
-    request.headers.get("x-herdr-bridge")?.trim() ||
-    url.searchParams.get("b")?.trim() ||
-    readCookie(request, BRIDGE_COOKIE);
-  if (!candidate || !BRIDGE_ID_RE.test(candidate)) return null;
-  return candidate;
-}
-
-function isValidCloseCode(code: number): boolean {
-  return (
-    Number.isInteger(code) &&
-    ((code >= 1000 && code <= 1003) ||
-      (code >= 1007 && code <= 1014) ||
-      (code >= 3000 && code <= 4999))
-  );
 }
 
 function safeClose(ws: WebSocket, code?: number, reason?: string): void {
@@ -131,25 +54,6 @@ function safeClose(ws: WebSocket, code?: number, reason?: string): void {
   } catch {
     // Socket already closed.
   }
-}
-
-function encodeBinaryFrame(sid: string, payload: Uint8Array): Uint8Array {
-  const sidBytes = encoder.encode(sid);
-  const frame = new Uint8Array(1 + sidBytes.length + payload.length);
-  frame[0] = sidBytes.length;
-  frame.set(sidBytes, 1);
-  frame.set(payload, 1 + sidBytes.length);
-  return frame;
-}
-
-function decodeBinaryFrame(buf: ArrayBuffer): { sid: string; payload: Uint8Array } | null {
-  const bytes = new Uint8Array(buf);
-  if (bytes.length < 2) return null;
-  const sidLen = bytes[0];
-  if (sidLen === 0 || 1 + sidLen > bytes.length) return null;
-  const sid = decoder.decode(bytes.subarray(1, 1 + sidLen));
-  const payload = bytes.subarray(1 + sidLen);
-  return { sid, payload };
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +429,8 @@ export class BridgeRelay extends DurableObject<Env> {
   private onClientMessage(att: ClientAttachment, message: string | ArrayBuffer): void {
     const upstream = this.getUpstream();
     if (!upstream) {
-      safeClose(this.getClient(att.sid)!, 1012, "bridge offline");
+      const client = this.getClient(att.sid);
+      if (client) safeClose(client, 1012, "bridge offline");
       return;
     }
 

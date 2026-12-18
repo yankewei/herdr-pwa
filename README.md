@@ -151,6 +151,7 @@ herdr-bridge revoke <id-or-prefix>
 - **Mobile input** — special keys (Esc, Tab, Ctrl+C, Ctrl+D, arrows, PgUp, PgDn, Enter), a composer backed by `terminal.send`, interrupt/kill actions, and iOS visual viewport keyboard resizing.
 - **Herdr app mod** — adds `Herdr PWA` to the command palette with bridge status, start/stop, Wi-Fi and HTTPS QR switching, link copy, paired device list, and revocation.
 - **PWA** — installs over HTTPS with a service worker, standalone display, white light theme, and safe-area insets.
+- **Routes** — real page URLs (`/`, `/pair`, `/push`, `/terminal/<pane-id>`) support bookmarking, sharing, and reload restore. Headless terminals without a Herdr pane fall back to their terminal address in the URL.
 
 ## Reference
 
@@ -214,6 +215,7 @@ crates/herdr-bridge/src/
   setup.rs     embedded Herdr mod installer and macOS launchd / Linux systemd auto-start
 web/src/
   App.tsx            pairing flow, terminal list, event store, visibility sync, and notification deep links
+  app/router.ts      URL routes and pane-id <-> terminal-address mapping for deep links
   PushPanel.tsx      Web Push toggle, per-event preferences, iOS/HTTPS guidance, and test push
   SpacePaneSheet.tsx Herdr space/pane creation, headless terminal.run, templates, and machine picker
   TerminalView.tsx   xterm.js attach stream, search, observe-only mode, photo/file put, next-blocked switch
