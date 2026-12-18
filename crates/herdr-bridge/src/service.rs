@@ -121,6 +121,10 @@ pub async fn status_json(config_path: &Path, config: &Config, state_dir: &Path) 
     let resolved_public = config.resolved_public_url();
     let https_url = resolved_public.as_ref().map(|(url, _)| url.clone());
     let public_source = resolved_public.as_ref().map(|(_, source)| *source);
+    let relay_url = config.relay_url();
+    let bridge_id = relay_url.as_ref().and_then(|_| {
+        state::load(state_dir).ok().and_then(|s| s.relay_secret).map(|secret| state::derive_bridge_id(&secret))
+    });
 
     json!({
         "running": running,
@@ -132,6 +136,9 @@ pub async fn status_json(config_path: &Path, config: &Config, state_dir: &Path) 
         "public_url": config.base_url(),
         "https_url": https_url,
         "public_source": public_source,
+        "relay_url": relay_url,
+        "relay_connected": running && health.as_ref().and_then(|h| h["relay_connected"].as_bool()).unwrap_or(false),
+        "bridge_id": bridge_id,
         "config": config_path.display().to_string(),
         "config_exists": config_path.is_file(),
     })
@@ -202,6 +209,7 @@ pub async fn start_service(
 }
 
 pub async fn stop_service(config_path: &Path, config: &Config, state_dir: &Path) -> Result<Value> {
+    crate::setup::stop_os_service_if_installed();
     let current = health(config).await;
     if current.is_none() {
         let _ = std::fs::remove_file(pid_path(state_dir));

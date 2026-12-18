@@ -3,10 +3,10 @@
 herdr-pwa is a phone PWA for [herdr-core](https://github.com/herdrdev/herdr-core) with a companion [Herdr app](https://github.com/herdrdev/herdr-app) mod that handles pairing and bridge control.
 
 ```text
-Phone PWA (installable, xterm.js)
-        │ Wi-Fi HTTP or Cloudflare named tunnel HTTPS and WSS
+Phone PWA (installable, xterm.js, Web Push)
+        │ HTTPS / WSS via Cloudflare Worker relay (or Wi-Fi HTTP / named tunnel)
         ▼
-herdr-bridge (Rust, embeds the PWA)
+herdr-bridge (single Rust binary, embeds PWA + Herdr mod)
         │ herdr-core protocol (Unix socket or named pipe)
         ▼
 herdr-core and the Herdr app mod
@@ -27,22 +27,44 @@ herdr-core and the Herdr app mod
 ## Requirements
 
 - `herdr-core` 0.1.23 or newer. Newer cores also support ordered size control.
-- Rust stable (edition 2024) and Node.js 20 or newer with npm when building from source.
-- [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) when you want remote HTTPS access and an installable PWA over your own domain.
+- Prebuilt releases need no toolchain or tunnel setup.
+- Rust stable (edition 2024) and Node.js 20+ with npm only when building from source.
 
-## Quick start
+## Quick start (one line)
 
 ```sh
-# 1. Build the PWA and the bridge, then install the mod from this checkout
-scripts/install.sh
-
-# 2. Start the bridge, or click "Start bridge" in the Herdr PWA mod
-~/.local/bin/herdr-bridge service start
+curl -fsSL https://herdr-pwa.yankewei.site/install.sh | sh
 ```
 
-Open the Herdr app, run `Herdr PWA` from the command palette (`Cmd+Shift+P` or `Ctrl+Shift+P`), click `Pair a device`, and scan the QR code with your phone.
+The installer downloads the prebuilt `herdr-bridge` binary for your platform to `~/.local/bin/herdr-bridge` and runs `herdr-bridge setup`, which extracts the embedded Herdr app mod, configures the Cloudflare Worker relay, and registers login auto-start (LaunchAgent on macOS, `systemd --user` on Linux).
 
-On the same Wi-Fi network, `herdr-bridge` listens on `0.0.0.0:8787` and detects the active LAN IP each time you generate a pairing code. Switching Wi-Fi networks or renewing a DHCP lease needs no configuration change.
+Open the Herdr app, run `Herdr PWA` from the command palette (`Cmd+Shift+P` or `Ctrl+Shift+P`), click `Pair a device`, and scan the HTTPS QR code with your phone (or open `https://herdr-pwa.yankewei.site`, add it to your iPhone Home Screen, and enter the 8-character code).
+
+### Build from source
+
+```sh
+# 1. Build the PWA and the bridge, then install the binary and mod from this checkout
+scripts/install.sh
+
+# 2. Install login auto-start and start the bridge (or run `herdr-bridge service start`)
+~/.local/bin/herdr-bridge setup
+```
+
+### Self-hosting the Cloudflare Worker relay
+
+Anyone can deploy their own private relay Worker (Cloudflare Workers Static Assets + Durable Objects with WebSocket Hibernation) in one command using the Cloudflare `cf` CLI:
+
+```sh
+cd worker && npm install && npm run deploy
+```
+
+Then point your local bridge at your Worker URL:
+
+```sh
+herdr-bridge setup --relay-url https://<your-worker>.workers.dev
+```
+
+Set `relay_url = ""` in `~/.config/herdr-pwa/bridge.toml` if you want to disable the relay completely and use only same-Wi-Fi LAN or your own Cloudflare named tunnel (`~/.cloudflared/config.yml`).
 
 ### Remote HTTPS and installable PWA with Cloudflare named tunnel
 
@@ -112,7 +134,8 @@ Create `~/.config/herdr-pwa/bridge.toml` only when you want to override a defaul
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `listen` | `0.0.0.0:8787` | Local HTTP and WebSocket bind address. Change the port here, or set `127.0.0.1:8787` to disable direct LAN access. |
-| `public_url` | auto | External HTTPS URL override. Leave unset to read `~/.cloudflared/config.yml`. |
+| `relay_url` | hosted relay | Cloudflare Worker relay URL for zero-config HTTPS and Web Push. Set to `""` to disable the relay. |
+| `public_url` | auto | External HTTPS URL override. Leave unset to use `relay_url` or `~/.cloudflared/config.yml`. |
 | `lan_url` | auto | LAN URL override, such as `http://192.168.1.20:8787`. |
 | `core_socket` | auto | Path to the `herdr-core` socket or named pipe. |
 | `session` | `default` | `herdr-core` session name (`HC_SESSION`). |
@@ -128,9 +151,10 @@ Environment variables:
 ## CLI
 
 ```text
+herdr-bridge setup [--relay-url URL] [--no-autostart] [--no-mod]
 herdr-bridge run [--managed]          run in the foreground
-herdr-bridge status                   JSON status (running, managed, connections, lan_url, https_url)
-herdr-bridge service start|stop       background process with pid and log files
+herdr-bridge status                   JSON status (running, managed, connections, lan_url, https_url, relay_connected)
+herdr-bridge service start|stop|install|uninstall
 herdr-bridge devices                  paired devices (no tokens)
 herdr-bridge code [--new] [--existing] [--public] [--json] [--qr-dir DIR]
 herdr-bridge revoke <id-or-prefix>
@@ -192,22 +216,26 @@ crates/herdr-bridge/src/
   state.rs     file-locked pairing codes, devices, VAPID keys, push subscriptions, and token persistence
   core.rs      plain RPC, event stream, and framed attach client
   push.rs      Web Push (RFC 8291/8292) encryption, VAPID signing, delivery, and core event watcher
+  relay.rs     outbound WebSocket tunnel client to the Cloudflare Worker relay
   server.rs    axum HTTP and WebSocket routes, auth, heartbeat, revocation, embedded PWA assets
   service.rs   health checks and background process lifecycle
+  setup.rs     embedded Herdr mod installer and macOS launchd / Linux systemd auto-start
 web/src/
-  App.tsx          pairing flow, terminal list, event store, visibility sync, and notification deep links
-  PushPanel.tsx    Web Push toggle, per-event preferences, iOS/HTTPS guidance, and test push
-  TerminalView.tsx xterm.js attach stream, touch scrolling, keybar, composer, and reconnect
-  sw.ts            custom Workbox Service Worker with `push` and `notificationclick` handlers
+  App.tsx            pairing flow, terminal list, event store, visibility sync, and notification deep links
+  PushPanel.tsx      Web Push toggle, per-event preferences, iOS/HTTPS guidance, and test push
+  SpacePaneSheet.tsx Herdr space/pane creation, headless terminal.run, templates, and machine picker
+  TerminalView.tsx   xterm.js attach stream, search, observe-only mode, photo/file put, next-blocked switch
+  sw.ts              custom Workbox Service Worker with `push` and `notificationclick` handlers
   api.ts / push.ts / types.ts / styles.css
-mods/herdr-pwa/    Herdr app mod for bridge control, QR switching, and device revocation
+worker/              Cloudflare Worker (Static Assets + BridgeRelay & PairIndex Durable Objects + /install.sh)
+mods/herdr-pwa/      Herdr app mod for bridge control, QR switching, and device revocation
 ```
 
 ## Current limitations and roadmap
 
 - Unix (macOS and Linux) is tested. Windows named-pipe and detached service code is experimental.
 - Web Push requires an HTTPS origin (and on iOS, installing the PWA via Share → Add to Home Screen). LAN `http://` connections still receive live updates while open.
-- The UI does not include file management, terminal creation, an observe-only toggle, or multi-device presence yet. The RPC allowlist already permits `terminal.run` for a future creation UI.
+- The UI does not include a standalone repository file browser/diff viewer or multi-device presence yet.
 - Herdr app mods cannot host web views, so the bridge serves the PWA and the mod controls pairing and bridge state from the desktop.
 
 ## License

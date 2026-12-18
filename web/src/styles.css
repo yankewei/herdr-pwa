@@ -49,6 +49,9 @@
   --code-text: #1e293b;
   --term-bg: #ffffff;
   --term-scrollbar: #cbd5e1;
+  --composer-bg: rgba(15, 23, 42, 0.04);
+  --composer-bg-focus: rgba(15, 23, 42, 0.06);
+  --composer-border: rgba(15, 23, 42, 0.07);
   --overlay-bg: rgba(255, 255, 255, 0.78);
   --switch-off: #cbd5e1;
   --agent-tile-bg: #ffffff;
@@ -192,6 +195,9 @@
     --code-text: #e5e7eb;
     --term-bg: #0b0f14;
     --term-scrollbar: #3a3a3c;
+    --composer-bg: rgba(255, 255, 255, 0.06);
+    --composer-bg-focus: rgba(255, 255, 255, 0.09);
+    --composer-border: rgba(255, 255, 255, 0.07);
     --overlay-bg: rgba(11, 15, 20, 0.74);
     --switch-off: #39393d;
     --agent-tile-bg: #ffffff;
@@ -691,17 +697,6 @@ code {
 .icon-button.install-ready {
   color: var(--accent);
   background: var(--glass-tint-bg);
-}
-
-.bell-dot {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  background: var(--accent-2);
-  box-shadow: 0 0 6px rgba(20, 184, 166, 0.6);
 }
 
 .icon-button:active {
@@ -1935,7 +1930,7 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
 .composer {
   flex: none;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
   padding: 5px calc(10px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(10px + var(--safe-left));
   background: var(--term-bg);
@@ -1948,33 +1943,33 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
   }
 }
 
-.composer input {
+.composer textarea {
   flex: 1;
   min-width: 0;
-  height: 42px;
-  border-radius: 999px;
-  border: 0;
-  background: var(--glass-bg);
-  -webkit-backdrop-filter: blur(22px) saturate(190%);
-  backdrop-filter: blur(22px) saturate(190%);
-  box-shadow: var(--glass-shadow-sm);
-  padding: 0 16px;
+  min-height: 42px;
+  max-height: 132px;
+  border-radius: 21px;
+  border: 1px solid var(--composer-border);
+  background: var(--composer-bg);
+  padding: 10px 16px;
+  font-family: inherit;
   font-size: 16px;
+  line-height: 1.35;
   outline: none;
+  resize: none;
+  overflow-y: hidden;
   transition: box-shadow 0.16s ease, background 0.16s ease;
 }
 
-.composer input:focus {
-  background: var(--glass-bg-active);
-  box-shadow:
-    var(--glass-shadow-sm),
-    0 0 0 2.5px var(--focus-ring);
+.composer textarea:focus {
+  background: var(--composer-bg-focus);
+  box-shadow: 0 0 0 2.5px var(--focus-ring);
 }
 
 .send-button {
   flex: none;
+  width: 42px;
   height: 42px;
-  min-width: 68px;
   border-radius: 999px;
   border: 0;
   background: var(--primary-bg);
@@ -1982,15 +1977,29 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
   box-shadow:
     0 6px 18px -4px rgba(13, 148, 136, 0.45),
     inset 0 1px 0.75px rgba(255, 255, 255, 0.36);
-  font-weight: 700;
-  font-size: 13.5px;
-  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
   transition: transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.12s ease;
 }
 
-.send-button:active {
+.send-button:disabled {
+  opacity: 0.45;
+}
+
+.send-button:active:not(:disabled) {
   transform: scale(0.93);
   opacity: 0.92;
+}
+
+.send-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: spin 0.75s linear infinite;
 }
 
 .read-view {
@@ -2715,7 +2724,7 @@ html[data-nav="back"]::view-transition-new(root) {
   .term-identity,
   .term-more-btn,
   .key-button,
-  .composer input,
+  .composer textarea,
   .brand-glass,
   .glass-group,
   .filter-pills,
@@ -2729,4 +2738,245 @@ html[data-nav="back"]::view-transition-new(root) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+}
+
+/* Visually hidden file input */
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Terminal header right actions & next-blocked quick switch */
+
+.term-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.term-next-blocked {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--amber-border);
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.term-next-blocked:active {
+  transform: scale(0.96);
+}
+
+.term-menu-item.active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Terminal search bar */
+
+.term-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--header-bg);
+  border-bottom: 1px solid var(--border-soft);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  z-index: 5;
+}
+
+.term-search-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--composer-bg);
+  border: 1px solid var(--composer-border);
+  color: var(--muted);
+}
+
+.term-search-input-wrap:focus-within {
+  background: var(--composer-bg-focus);
+  border-color: var(--accent);
+}
+
+.term-search-input-wrap input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  outline: none;
+}
+
+.term-search-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.term-search-nav {
+  width: 32px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border-soft);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.term-search-nav:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.term-search-done {
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.read-match {
+  background: rgba(245, 158, 11, 0.32);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.read-match.active {
+  background: rgba(217, 119, 6, 0.78);
+  color: #ffffff;
+}
+
+/* Observe-only bottom bar */
+
+.observe-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: var(--header-bg);
+  border-top: 1px solid var(--border-soft);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
+.observe-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.observe-unlock {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Composer file/photo attach button */
+
+.attach-button {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--composer-border);
+  background: var(--composer-bg);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.attach-button:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.attach-button:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.attach-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Keep-alive toggle row inside SpacePaneSheet */
+
+.sheet-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-2);
+  cursor: pointer;
+}
+
+.sheet-toggle-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sheet-toggle-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.sheet-toggle-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
 }

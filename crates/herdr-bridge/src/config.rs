@@ -5,6 +5,15 @@ use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
+/// Default Cloudflare Worker relay URL compiled into the binary.
+/// Overridden by `HERDR_PWA_DEFAULT_RELAY_URL` at compile time,
+/// `HERDR_PWA_RELAY_URL` at runtime, or `relay_url` in `bridge.toml`
+/// (set `relay_url = ""` to disable the relay).
+pub const DEFAULT_RELAY_URL: &str = match option_env!("HERDR_PWA_DEFAULT_RELAY_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "https://herdr-pwa.yankewei.site",
+};
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -14,6 +23,10 @@ pub struct Config {
     /// Optional external HTTPS URL override (Cloudflare named tunnel / reverse proxy).
     #[serde(default)]
     pub public_url: String,
+    /// Optional Cloudflare Worker relay URL (e.g. https://herdr-pwa.example.workers.dev).
+    /// Set to "" in bridge.toml to explicitly disable the default relay.
+    #[serde(default)]
+    pub relay_url: Option<String>,
     /// Optional LAN URL override (e.g. http://192.168.1.20:8787).
     /// When empty and listening on a non-loopback address, the bridge
     /// detects the active LAN IP at runtime.
@@ -39,6 +52,7 @@ impl Default for Config {
         Config {
             listen: default_listen(),
             public_url: String::new(),
+            relay_url: None,
             lan_url: String::new(),
             core_socket: None,
             session: None,
@@ -77,11 +91,30 @@ impl Config {
         (!configured.is_empty()).then(|| configured.to_string())
     }
 
-    /// External URL from `bridge.toml` or a matching `~/.cloudflared/config.yml` ingress,
-    /// along with its source ("config" or "cloudflared").
+    /// Effective Cloudflare Worker relay URL, without a trailing slash.
+    /// Priority: `HERDR_PWA_RELAY_URL` env var -> `bridge.toml` `relay_url` -> `DEFAULT_RELAY_URL`.
+    /// Setting the env var or `relay_url` to `""` disables the relay.
+    pub fn relay_url(&self) -> Option<String> {
+        if let Ok(env_val) = std::env::var("HERDR_PWA_RELAY_URL") {
+            let trimmed = env_val.trim().trim_end_matches('/');
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(configured) = self.relay_url.as_deref() {
+            let trimmed = configured.trim().trim_end_matches('/');
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        let trimmed = DEFAULT_RELAY_URL.trim().trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// External URL from `bridge.toml`, configured relay Worker, or a matching
+    /// `~/.cloudflared/config.yml` ingress, along with its source.
     pub fn resolved_public_url(&self) -> Option<(String, &'static str)> {
         if let Some(url) = self.explicit_public_url() {
             return Some((url, "config"));
+        }
+        if let Some(url) = self.relay_url() {
+            return Some((url, "relay"));
         }
         discover_cloudflared_url(self.listen_port()).map(|url| (url, "cloudflared"))
     }
@@ -544,5 +577,22 @@ ingress:
         assert!(!is_usable_lan_ipv4(std::net::Ipv4Addr::new(100, 64, 0, 1)));
         assert!(!is_usable_lan_ipv4(std::net::Ipv4Addr::new(169, 254, 1, 1)));
         assert!(!is_usable_lan_ipv4(std::net::Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn relay_url_resolves_and_can_be_disabled() {
+        let cfg = Config { relay_url: Some("https://herdr-pwa.example.workers.dev/".into()), ..Config::default() };
+        assert_eq!(cfg.relay_url().as_deref(), Some("https://herdr-pwa.example.workers.dev"));
+        assert_eq!(cfg.resolved_public_url(), Some(("https://herdr-pwa.example.workers.dev".into(), "relay")));
+
+        let disabled = Config { relay_url: Some(String::new()), ..Config::default() };
+        assert!(disabled.relay_url().is_none());
+
+        let explicit_wins = Config {
+            public_url: "https://custom.example.com".into(),
+            relay_url: Some("https://herdr-pwa.example.workers.dev".into()),
+            ..Config::default()
+        };
+        assert_eq!(explicit_wins.resolved_public_url(), Some(("https://custom.example.com".into(), "config")));
     }
 }

@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import AgentIcon from "./AgentIcon";
-import { closePaneApi, describeError, getMe, rpc, wsUrl } from "./api";
+import { closePaneApi, describeError, getMe, putTerminalFile, rpc, wsUrl } from "./api";
 import {
   clampTerminalFontSize,
   defaultTerminalFontSize,
+  getSavedObserveOnlyPref,
   getSavedTerminalFontSize,
   getSavedWakeLockPref,
   haptic,
@@ -17,6 +19,7 @@ import {
   MIN_TERM_FONT_SIZE,
   prefersReducedMotion,
   requestScreenWakeLock,
+  saveObserveOnlyPref,
   saveTerminalFontSize,
   saveWakeLockPref,
   type WakeLockSentinelLike,
@@ -131,11 +134,17 @@ function closeMessage(info: { reason?: string; exit_code?: number | null; signal
 export default function TerminalView({
   terminal,
   paneInfo,
+  nextBlocked,
+  otherBlockedCount = 0,
+  onSwitchTerminal,
   onBack,
   onPaneClosed,
 }: {
   terminal: TerminalRecord;
   paneInfo?: PaneInfo;
+  nextBlocked?: TerminalRecord;
+  otherBlockedCount?: number;
+  onSwitchTerminal?: (address: string) => void;
   onBack: () => void;
   onPaneClosed?: () => void;
 }) {
@@ -145,9 +154,13 @@ export default function TerminalView({
 
   const screenRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const readViewRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const readyRef = useRef(false);
@@ -170,6 +183,14 @@ export default function TerminalView({
   const [overlay, setOverlay] = useState<OverlayState | null>(null);
   const [composer, setComposer] = useState("");
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [observeOnly, setObserveOnly] = useState<boolean>(getSavedObserveOnlyPref);
+  const observeOnlyRef = useRef(observeOnly);
+  observeOnlyRef.current = observeOnly;
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResult, setSearchResult] = useState<{ index: number; count: number }>({ index: -1, count: 0 });
+  const [readMatchIdx, setReadMatchIdx] = useState(0);
   const [flash, setFlash] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [read, setRead] = useState<{ text: string; loading: boolean; error?: string } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -207,6 +228,16 @@ export default function TerminalView({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxHeight = 132;
+    const nextHeight = Math.min(el.scrollHeight, maxHeight);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? "auto" : "hidden";
+  }, [composer]);
 
   const dismissKeyboard = useCallback(() => {
     lastBlurAtRef.current = performance.now();
@@ -289,12 +320,17 @@ export default function TerminalView({
       theme: colorSchemeQuery()?.matches ? DARK_THEME : LIGHT_THEME,
     });
     const fit = new FitAddon();
+    const search = new SearchAddon();
     const unicode11 = new Unicode11Addon();
     term.loadAddon(fit);
+    term.loadAddon(search);
     term.loadAddon(unicode11);
     term.unicode.activeVersion = "11";
     term.loadAddon(new WebLinksAddon());
     term.open(host);
+    const onSearchResults = search.onDidChangeResults((e) => {
+      setSearchResult({ index: e.resultIndex, count: e.resultCount });
+    });
 
     // Enable hardware-accelerated WebGL rendering when available, with automatic
     // fallback to DOM on context loss (e.g. iOS background eviction) and clean
@@ -365,7 +401,7 @@ export default function TerminalView({
     };
 
     const onData = term.onData((data) => {
-      if (readyRef.current) sendBytes(data);
+      if (readyRef.current && !observeOnlyRef.current) sendBytes(data);
     });
     const onResize = term.onResize(() => {
       // Resize is sent explicitly by our ResizeObserver, not by SIZE_CONTROL updates.
@@ -376,6 +412,7 @@ export default function TerminalView({
     const onBufferChange = term.buffer.onBufferChange(syncScrollState);
     termRef.current = term;
     fitRef.current = fit;
+    searchRef.current = search;
 
     // Touch scrolling & pinch-to-zoom for mobile: xterm v6's custom viewport
     // does not reliably handle vertical touch drag on iOS/Android, and
@@ -564,7 +601,7 @@ export default function TerminalView({
     // keeps the virtual keyboard from popping up or staying trapped open when
     // tapping the terminal, while desktop mouse clicks and link taps still work.
     const onMouseDownCapture = () => {
-      if (performance.now() - lastTouchTime < 800 && term.textarea && !term.textarea.disabled) {
+      if ((observeOnlyRef.current || performance.now() - lastTouchTime < 800) && term.textarea && !term.textarea.disabled) {
         const ta = term.textarea;
         ta.disabled = true;
         queueMicrotask(() => {
@@ -593,10 +630,12 @@ export default function TerminalView({
       onScroll.dispose();
       onWriteParsed.dispose();
       onBufferChange.dispose();
+      onSearchResults.dispose();
       detachWebgl();
       readyRef.current = false;
       termRef.current = null;
       fitRef.current = null;
+      searchRef.current = null;
       setScrolledUp(false);
       term.dispose();
     };
@@ -1357,10 +1396,164 @@ export default function TerminalView({
     }
   };
 
+  const toggleObserveOnly = useCallback(
+    (next: boolean) => {
+      haptic(6);
+      setObserveOnly(next);
+      saveObserveOnlyPref(next);
+      if (next) dismissKeyboard();
+      window.requestAnimationFrame(() => {
+        try {
+          fitRef.current?.fit();
+        } catch {
+          // ignore
+        }
+        sendResize();
+      });
+    },
+    [dismissKeyboard, sendResize],
+  );
+
+  const searchDecorations = useMemo(
+    () => ({
+      matchBackground: "#f59e0b55",
+      matchOverviewRuler: "#f59e0b",
+      activeMatchBackground: "#d97706cc",
+      activeMatchBorder: "#b45309",
+      activeMatchColorOverviewRuler: "#d97706",
+    }),
+    [],
+  );
+
+  const readMatches = useMemo(() => {
+    if (isLive || !searchOpen || !searchQuery || !read?.text) return [] as { start: number; end: number }[];
+    const q = searchQuery.toLowerCase();
+    const hay = read.text.toLowerCase();
+    const out: { start: number; end: number }[] = [];
+    let pos = 0;
+    while (out.length < 500) {
+      const idx = hay.indexOf(q, pos);
+      if (idx === -1) break;
+      out.push({ start: idx, end: idx + q.length });
+      pos = idx + Math.max(1, q.length);
+    }
+    return out;
+  }, [isLive, searchOpen, searchQuery, read?.text]);
+
+  const openSearch = useCallback(() => {
+    haptic(5);
+    setMenuOpen(false);
+    setSearchOpen(true);
+    window.setTimeout(() => searchInputRef.current?.focus(), 40);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchResult({ index: -1, count: 0 });
+    setReadMatchIdx(0);
+    searchRef.current?.clearDecorations();
+    searchInputRef.current?.blur();
+  }, []);
+
+  const stepSearch = useCallback(
+    (direction: "next" | "prev") => {
+      if (!searchQuery) return;
+      haptic(4);
+      if (isLive) {
+        const opts = { caseSensitive: false, incremental: false, decorations: searchDecorations };
+        if (direction === "next") searchRef.current?.findNext(searchQuery, opts);
+        else searchRef.current?.findPrevious(searchQuery, opts);
+      } else if (readMatches.length > 0) {
+        setReadMatchIdx((prev) =>
+          direction === "next"
+            ? (prev + 1) % readMatches.length
+            : (prev - 1 + readMatches.length) % readMatches.length,
+        );
+      }
+    },
+    [isLive, searchQuery, searchDecorations, readMatches.length],
+  );
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    if (isLive) {
+      if (!searchQuery) {
+        searchRef.current?.clearDecorations();
+        setSearchResult({ index: -1, count: 0 });
+        return;
+      }
+      searchRef.current?.findPrevious(searchQuery, {
+        caseSensitive: false,
+        incremental: true,
+        decorations: searchDecorations,
+      });
+    } else {
+      setReadMatchIdx(0);
+    }
+  }, [isLive, searchOpen, searchQuery, searchDecorations]);
+
+  useEffect(() => {
+    if (isLive || !searchOpen || readMatches.length === 0) return;
+    const activeEl = readViewRef.current?.querySelector<HTMLElement>("mark.read-match.active");
+    activeEl?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [isLive, searchOpen, readMatchIdx, readMatches.length]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        openSearch();
+      } else if (e.key === "Escape" && searchOpen) {
+        e.preventDefault();
+        closeSearch();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openSearch, closeSearch, searchOpen]);
+
+  const uploadFile = useCallback(
+    async (file: File) => {
+      if (!isLive || uploading) return;
+      haptic(6);
+      setUploading(true);
+      setFlash(null);
+      try {
+        const res = await putTerminalFile(terminal.address, file);
+        setComposer((prev) => {
+          const prefix = prev && !/\s$/.test(prev) ? `${prev} ` : prev;
+          return `${prefix}${res.path} `;
+        });
+        setFlash({ tone: "info", text: `Attached ${file.name || "file"} · tap Send to share with agent` });
+        window.setTimeout(() => composerInputRef.current?.focus(), 40);
+      } catch (err) {
+        setFlash({ tone: "error", text: describeError(err) });
+      } finally {
+        setUploading(false);
+      }
+    },
+    [isLive, uploading, terminal.address],
+  );
+
+  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) void uploadFile(file);
+  };
+
+  const handleComposerPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const file = event.clipboardData?.files?.[0];
+    if (file && file.type.startsWith("image/")) {
+      event.preventDefault();
+      void uploadFile(file);
+    }
+  };
+
   const sendText = async (event: React.FormEvent) => {
     event.preventDefault();
     const text = composer;
-    if (!text.trim() || sending) return;
+    if (!text.trim() || sending || observeOnly) return;
     haptic(6);
     dismissKeyboard();
     setSending(true);
@@ -1376,6 +1569,7 @@ export default function TerminalView({
   };
 
   const toggleKeyboard = () => {
+    if (observeOnly) return;
     haptic(5);
     if (keyboardOpen) {
       dismissKeyboard();
@@ -1493,156 +1687,297 @@ export default function TerminalView({
           </div>
         </div>
 
-        {isLive ? (
-          <div className="term-menu-anchor">
+        <div className="term-header-actions">
+          {nextBlocked && otherBlockedCount > 0 && onSwitchTerminal && (
             <button
               type="button"
-              className={`term-more-btn ${menuOpen ? "open" : ""}`}
-              aria-label="Terminal actions"
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
+              className="term-next-blocked"
+              title={`Next waiting agent: ${terminalTitle(nextBlocked)} (${nextBlocked.address})`}
+              aria-label={`Switch to next waiting agent (${otherBlockedCount} waiting)`}
               onClick={() => {
-                haptic(5);
                 dismissKeyboard();
-                setMenuOpen((v) => !v);
+                onSwitchTerminal(nextBlocked.address);
               }}
             >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-                <circle cx="5.5" cy="12" r="1.75" />
-                <circle cx="12" cy="12" r="1.75" />
-                <circle cx="18.5" cy="12" r="1.75" />
-              </svg>
+              <span className="term-status-dot blocked" aria-hidden="true" />
+              <span>Next{otherBlockedCount > 1 ? ` · ${otherBlockedCount}` : ""}</span>
             </button>
+          )}
+          {isLive ? (
+            <div className="term-menu-anchor">
+              <button
+                type="button"
+                className={`term-more-btn ${menuOpen ? "open" : ""}`}
+                aria-label="Terminal actions"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => {
+                  haptic(5);
+                  dismissKeyboard();
+                  setMenuOpen((v) => !v);
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                  <circle cx="5.5" cy="12" r="1.75" />
+                  <circle cx="12" cy="12" r="1.75" />
+                  <circle cx="18.5" cy="12" r="1.75" />
+                </svg>
+              </button>
 
-            {menuOpen && (
-              <div className="term-menu" role="menu" aria-label="Terminal actions">
-                <div className="term-menu-stepper" role="group" aria-label="Text size">
+              {menuOpen && (
+                <div className="term-menu" role="menu" aria-label="Terminal actions">
+                  <div className="term-menu-stepper" role="group" aria-label="Text size">
+                    <button
+                      type="button"
+                      className="term-step-btn"
+                      disabled={fontSize <= MIN_TERM_FONT_SIZE}
+                      aria-label="Decrease text size"
+                      onClick={() => {
+                        haptic(4);
+                        updateFontSize(fontSize - 1);
+                      }}
+                    >
+                      A−
+                    </button>
+                    <button
+                      type="button"
+                      className="term-step-value"
+                      title="Reset text size"
+                      aria-label={`Text size ${fontSize}px, tap to reset`}
+                      onClick={() => {
+                        haptic(4);
+                        updateFontSize(defaultTerminalFontSize());
+                      }}
+                    >
+                      {fontSize}px
+                    </button>
+                    <button
+                      type="button"
+                      className="term-step-btn"
+                      disabled={fontSize >= MAX_TERM_FONT_SIZE}
+                      aria-label="Increase text size"
+                      onClick={() => {
+                        haptic(4);
+                        updateFontSize(fontSize + 1);
+                      }}
+                    >
+                      A+
+                    </button>
+                  </div>
+                  <div className="term-menu-divider" role="separator" />
                   <button
                     type="button"
-                    className="term-step-btn"
-                    disabled={fontSize <= MIN_TERM_FONT_SIZE}
-                    aria-label="Decrease text size"
-                    onClick={() => {
-                      haptic(4);
-                      updateFontSize(fontSize - 1);
-                    }}
+                    role="menuitem"
+                    className="term-menu-item"
+                    onClick={openSearch}
                   >
-                    A−
+                    <span>Find in terminal</span>
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="M20 20l-3.6-3.6" />
+                    </svg>
                   </button>
                   <button
                     type="button"
-                    className="term-step-value"
-                    title="Reset text size"
-                    aria-label={`Text size ${fontSize}px, tap to reset`}
+                    role="menuitemcheckbox"
+                    aria-checked={observeOnly}
+                    className={`term-menu-item ${observeOnly ? "active" : ""}`}
                     onClick={() => {
-                      haptic(4);
-                      updateFontSize(defaultTerminalFontSize());
+                      setMenuOpen(false);
+                      toggleObserveOnly(!observeOnly);
                     }}
                   >
-                    {fontSize}px
+                    <span>{observeOnly ? "Observe only (on)" : "Observe only"}</span>
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z" />
+                      <circle cx="12" cy="12" r="2.8" />
+                    </svg>
+                  </button>
+                  <div className="term-menu-divider" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="term-menu-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void interrupt();
+                    }}
+                  >
+                    <span>Stop</span>
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <rect x="9" y="9" width="6" height="6" rx="1.2" fill="currentColor" stroke="none" />
+                    </svg>
                   </button>
                   <button
                     type="button"
-                    className="term-step-btn"
-                    disabled={fontSize >= MAX_TERM_FONT_SIZE}
-                    aria-label="Increase text size"
+                    role="menuitem"
+                    className="term-menu-item"
                     onClick={() => {
-                      haptic(4);
-                      updateFontSize(fontSize + 1);
+                      haptic(5);
+                      setMenuOpen(false);
+                      setOverlay(null);
+                      setRetryNonce((n) => n + 1);
                     }}
                   >
-                    A+
+                    <span>Reconnect</span>
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                      <path d="M21 3v6h-6" />
+                    </svg>
+                  </button>
+                  <div className="term-menu-divider" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="term-menu-item destructive"
+                    disabled={closingPane}
+                    onClick={() => {
+                      haptic(6);
+                      setMenuOpen(false);
+                      dismissKeyboard();
+                      setConfirmKill(true);
+                    }}
+                  >
+                    <span>{paneInfo ? "Close Pane" : "Kill Terminal"}</span>
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M9.5 9.5l5 5M14.5 9.5l-5 5" />
+                    </svg>
                   </button>
                 </div>
-                <div className="term-menu-divider" role="separator" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="term-menu-item"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    void interrupt();
-                  }}
-                >
-                  <span>Stop</span>
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="17"
-                    height="17"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="9" />
-                    <rect x="9" y="9" width="6" height="6" rx="1.2" fill="currentColor" stroke="none" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="term-menu-item"
-                  onClick={() => {
-                    haptic(5);
-                    setMenuOpen(false);
-                    setOverlay(null);
-                    setRetryNonce((n) => n + 1);
-                  }}
-                >
-                  <span>Reconnect</span>
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="17"
-                    height="17"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                    <path d="M21 3v6h-6" />
-                  </svg>
-                </button>
-                <div className="term-menu-divider" role="separator" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="term-menu-item destructive"
-                  disabled={closingPane}
-                  onClick={() => {
-                    haptic(6);
-                    setMenuOpen(false);
-                    dismissKeyboard();
-                    setConfirmKill(true);
-                  }}
-                >
-                  <span>{paneInfo ? "Close Pane" : "Kill Terminal"}</span>
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="17"
-                    height="17"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="9" />
-                    <path d="M9.5 9.5l5 5M14.5 9.5l-5 5" />
-                  </svg>
-                </button>
-              </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`term-more-btn ${searchOpen ? "open" : ""}`}
+              aria-label="Find in output"
+              title="Find in output"
+              onClick={() => (searchOpen ? closeSearch() : openSearch())}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.6-3.6" />
+              </svg>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {searchOpen && (
+        <div className="term-search-bar" role="search">
+          <div className="term-search-input-wrap">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.6-3.6" />
+            </svg>
+            <input
+              ref={searchInputRef}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  stepSearch(e.shiftKey ? "prev" : "next");
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeSearch();
+                }
+              }}
+              placeholder="Find in terminal…"
+              aria-label="Find in terminal"
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck={false}
+              enterKeyHint="search"
+            />
+            {searchQuery && (
+              <span className="term-search-count">
+                {isLive
+                  ? searchResult.count > 0
+                    ? `${searchResult.index + 1}/${searchResult.count}`
+                    : "0"
+                  : readMatches.length > 0
+                    ? `${readMatchIdx + 1}/${readMatches.length}`
+                    : "0"}
+              </span>
             )}
           </div>
-        ) : (
-          <div className="term-header-spacer" aria-hidden="true" />
-        )}
-      </header>
+          <button
+            type="button"
+            className="term-search-nav"
+            disabled={!searchQuery || (isLive ? searchResult.count === 0 : readMatches.length === 0)}
+            aria-label="Previous match"
+            onClick={() => stepSearch("prev")}
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            className="term-search-nav"
+            disabled={!searchQuery || (isLive ? searchResult.count === 0 : readMatches.length === 0)}
+            aria-label="Next match"
+            onClick={() => stepSearch("next")}
+          >
+            ↓
+          </button>
+          <button type="button" className="term-search-done" onClick={closeSearch}>
+            Done
+          </button>
+        </div>
+      )}
 
       {menuOpen && <div className="term-menu-backdrop" aria-hidden="true" onClick={() => setMenuOpen(false)} />}
 
@@ -1714,118 +2049,202 @@ export default function TerminalView({
             )}
           </div>
 
-          <div
-            className="keybar-bar"
-            onTouchStart={onBottomTouchStart}
-            onTouchMove={onBottomTouchMove}
-            onTouchEnd={onBottomTouchEnd}
-            onTouchCancel={onBottomTouchEnd}
-          >
-            <div className="keybar" aria-label="Terminal keys">
-              {specialKeys.map((key) => (
-                <button
-                  key={key.label}
-                  type="button"
-                  className="key-button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    haptic(5);
-                    sendBytes(key.bytes);
-                  }}
-                >
-                  {key.label}
-                </button>
-              ))}
-              {wakeLockSupported && (
-                <button
-                  type="button"
-                  className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
-                  aria-pressed={keepAwake}
-                  aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
-                  title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
-                  onPointerDown={(e) => e.preventDefault()}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    haptic(6);
-                    const next = !keepAwake;
-                    setKeepAwake(next);
-                    saveWakeLockPref(next);
-                  }}
-                >
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="4" />
-                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                  </svg>
-                  <span>Awake</span>
-                </button>
-              )}
-            </div>
-            <div className="keybar-pinned">
-              <button
-                type="button"
-                className={`key-button key-kbd ${keyboardOpen ? "active" : ""}`}
-                aria-label={keyboardOpen ? "Hide keyboard" : "Open terminal keyboard"}
-                title={keyboardOpen ? "Hide keyboard" : "Type directly into terminal"}
-                onPointerDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
-                onMouseDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
-                onClick={toggleKeyboard}
-              >
-                {keyboardOpen ? (
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <rect x="2.5" y="4" width="19" height="11" rx="2" />
-                    <path d="M6 8h.01M9.5 8h.01M13 8h.01M16.5 8h.01M7.5 11.5h9" />
-                    <path d="M9 18.5l3 3 3-3" />
-                  </svg>
-                ) : (
-                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <rect x="2.5" y="5.5" width="19" height="13" rx="2.2" />
-                    <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 15h5" />
-                  </svg>
-                )}
+          {observeOnly ? (
+            <div className="observe-bar" role="status">
+              <span className="observe-label">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z" />
+                  <circle cx="12" cy="12" r="2.8" />
+                </svg>
+                <span>Observe only · input locked</span>
+              </span>
+              <button type="button" className="observe-unlock" onClick={() => toggleObserveOnly(false)}>
+                Unlock
               </button>
             </div>
-          </div>
+          ) : (
+            <>
+              <div
+                className="keybar-bar"
+                onTouchStart={onBottomTouchStart}
+                onTouchMove={onBottomTouchMove}
+                onTouchEnd={onBottomTouchEnd}
+                onTouchCancel={onBottomTouchEnd}
+              >
+                <div className="keybar" aria-label="Terminal keys">
+                  {specialKeys.map((key) => (
+                    <button
+                      key={key.label}
+                      type="button"
+                      className="key-button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        haptic(5);
+                        sendBytes(key.bytes);
+                      }}
+                    >
+                      {key.label}
+                    </button>
+                  ))}
+                  {wakeLockSupported && (
+                    <button
+                      type="button"
+                      className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
+                      aria-pressed={keepAwake}
+                      aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
+                      title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
+                      onPointerDown={(e) => e.preventDefault()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        haptic(6);
+                        const next = !keepAwake;
+                        setKeepAwake(next);
+                        saveWakeLockPref(next);
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="4" />
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                      </svg>
+                      <span>Awake</span>
+                    </button>
+                  )}
+                </div>
+                <div className="keybar-pinned">
+                  <button
+                    type="button"
+                    className={`key-button key-kbd ${keyboardOpen ? "active" : ""}`}
+                    aria-label={keyboardOpen ? "Hide keyboard" : "Open terminal keyboard"}
+                    title={keyboardOpen ? "Hide keyboard" : "Type directly into terminal"}
+                    onPointerDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+                    onMouseDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+                    onClick={toggleKeyboard}
+                  >
+                    {keyboardOpen ? (
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="2.5" y="4" width="19" height="11" rx="2" />
+                        <path d="M6 8h.01M9.5 8h.01M13 8h.01M16.5 8h.01M7.5 11.5h9" />
+                        <path d="M9 18.5l3 3 3-3" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="2.5" y="5.5" width="19" height="13" rx="2.2" />
+                        <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 15h5" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+              </div>
 
-          <form
-            className="composer"
-            onSubmit={sendText}
-            onTouchStart={onBottomTouchStart}
-            onTouchMove={onBottomTouchMove}
-            onTouchEnd={onBottomTouchEnd}
-            onTouchCancel={onBottomTouchEnd}
-          >
-            <input
-              ref={composerInputRef}
-              value={composer}
-              onChange={(e) => setComposer(e.target.value)}
-              placeholder="Message or command…"
-              aria-label="Send text to terminal"
-              autoCapitalize="off"
-              autoCorrect="off"
-              autoComplete="off"
-              enterKeyHint="send"
-              spellCheck={false}
-              disabled={sending}
-            />
-            <button className="send-button" type="submit" disabled={sending || !composer.trim()}>
-              {sending ? "…" : "Send"}
-            </button>
-          </form>
+              <form
+                className="composer"
+                onSubmit={sendText}
+                onTouchStart={onBottomTouchStart}
+                onTouchMove={onBottomTouchMove}
+                onTouchEnd={onBottomTouchEnd}
+                onTouchCancel={onBottomTouchEnd}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,*/*"
+                  className="sr-only"
+                  onChange={handleFileChange}
+                />
+                <button
+                  type="button"
+                  className={`attach-button ${uploading ? "uploading" : ""}`}
+                  aria-label="Send photo or file to terminal"
+                  title="Send photo or file to terminal"
+                  disabled={uploading || sending}
+                  onClick={() => {
+                    haptic(5);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  {uploading ? (
+                    <span className="term-spinner" aria-hidden="true" />
+                  ) : (
+                    <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 1 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" />
+                    </svg>
+                  )}
+                </button>
+                <textarea
+                  ref={composerInputRef}
+                  value={composer}
+                  onChange={(e) => setComposer(e.target.value)}
+                  onPaste={handleComposerPaste}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      e.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  placeholder={uploading ? "Uploading file…" : "Message or command…"}
+                  aria-label="Send text to terminal"
+                  rows={1}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  enterKeyHint="enter"
+                  spellCheck={false}
+                  disabled={sending}
+                />
+                <button
+                  className="send-button"
+                  type="submit"
+                  aria-label="Send"
+                  title="Send (⌘/Ctrl+Enter)"
+                  disabled={sending || uploading || !composer.trim()}
+                >
+                  {sending ? (
+                    <span className="send-spinner" aria-hidden="true" />
+                  ) : (
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 19V5" />
+                      <path d="M5 12l7-7 7 7" />
+                    </svg>
+                  )}
+                </button>
+              </form>
+            </>
+          )}
         </>
       ) : autoClosing ? (
         <div className="read-view">
           <div className="muted read-loading">Closing pane…</div>
         </div>
       ) : (
-        <div className="read-view">
+        <div className="read-view" ref={readViewRef}>
           <div className="finished-banner">
             Finished: {badge.word}
             {terminal.reason && terminal.reason !== badge.word ? ` · ${terminal.reason}` : ""}
           </div>
           {read?.loading && <div className="muted read-loading">Reading saved screen…</div>}
           {read?.error && <div className="notice error">{read.error}</div>}
-          {read && !read.loading && !read.error && <pre className="read-text">{read.text}</pre>}
+          {read && !read.loading && !read.error && (
+            <pre className="read-text">
+              {readMatches.length > 0
+                ? (() => {
+                    const parts: React.ReactNode[] = [];
+                    let cursor = 0;
+                    readMatches.forEach((m, i) => {
+                      if (m.start > cursor) parts.push(read.text.slice(cursor, m.start));
+                      parts.push(
+                        <mark key={m.start} className={`read-match ${i === readMatchIdx ? "active" : ""}`}>
+                          {read.text.slice(m.start, m.end)}
+                        </mark>,
+                      );
+                      cursor = m.end;
+                    });
+                    if (cursor < read.text.length) parts.push(read.text.slice(cursor));
+                    return parts;
+                  })()
+                : read.text}
+            </pre>
+          )}
         </div>
       )}
       {confirmKill && (

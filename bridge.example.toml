@@ -9,8 +9,12 @@
 # Set to "127.0.0.1:8787" to disable direct LAN access.
 # listen = "0.0.0.0:8787"
 
+# Cloudflare Worker relay URL for zero-config remote HTTPS, installable PWA, and Web Push.
+# Set to "" to disable the relay and use LAN / your own tunnel only.
+# relay_url = "https://herdr-pwa.example.workers.dev"
+
 # External HTTPS URL override, for example a Cloudflare named tunnel or reverse proxy.
-# Leave unset to read a matching hostname from ~/.cloudflared/config.yml.
+# Leave unset to use relay_url or a matching hostname from ~/.cloudflared/config.yml.
 # public_url = "https://herdr.example.com"
 
 # LAN URL override for same Wi-Fi access.

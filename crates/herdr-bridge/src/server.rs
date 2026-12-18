@@ -4,8 +4,10 @@ use crate::app::{self, PaneCloseRequest, PaneNewRequest, SpaceCloseRequest, Spac
 use crate::config::{self, Config};
 use crate::core::{self, ApiError, Frame};
 use crate::push::{self, PushService, VisibilityTracker};
+use crate::relay::{self, RelayHandle};
 use crate::state::{self, PushPrefs, PushSubscription};
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
@@ -27,6 +29,7 @@ const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const PAIR_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_RATE_LIMIT: usize = 15;
+const MAX_RPC_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist/"]
@@ -41,6 +44,7 @@ pub struct AppState {
     pub pair_attempts: Arc<Mutex<VecDeque<Instant>>>,
     pub visibility: VisibilityTracker,
     pub push: PushService,
+    pub relay: RelayHandle,
 }
 
 impl AppState {
@@ -49,6 +53,7 @@ impl AppState {
         let state_dir = Arc::new(state_dir);
         let visibility = VisibilityTracker::default();
         let push = PushService::new(config.clone(), state_dir.clone(), visibility.clone());
+        let relay = RelayHandle::default();
         AppState {
             config,
             state_dir,
@@ -57,6 +62,7 @@ impl AppState {
             pair_attempts: Arc::new(Mutex::new(VecDeque::new())),
             visibility,
             push,
+            relay,
         }
     }
 
@@ -87,7 +93,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
         .route("/api/me", get(me))
-        .route("/api/rpc", post(rpc))
+        .route("/api/rpc", post(rpc).layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES)))
         .route("/api/app/spaces", get(app_spaces))
         .route("/api/app/space/new", post(app_space_new))
         .route("/api/app/space/close", post(app_space_close))
@@ -110,6 +116,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "connections": st.connections.load(Ordering::Relaxed),
+        "relay_connected": st.relay.is_connected(),
     }))
 }
 
@@ -829,6 +836,8 @@ pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
         eprintln!("herdr-bridge: failed to initialize VAPID keys: {err:#}");
     }
     let watcher_task = tokio::spawn(push::run_watcher(app_state.push.clone()));
+    let relay_task =
+        tokio::spawn(relay::run_relay(app_state.config.clone(), app_state.state_dir.clone(), app_state.relay.clone()));
     let app = router(app_state);
     println!("herdr-bridge listening on http://{addr}");
     if let Some(lan) = lan_url {
@@ -838,6 +847,7 @@ pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
         println!("public URL: {url} ({source})");
     }
     let serve_result = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await;
+    relay_task.abort();
     watcher_task.abort();
     serve_result?;
     Ok(())

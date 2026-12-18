@@ -7,6 +7,8 @@ import {
   getAppSpaces,
   getMe,
   getPushStatus,
+  listMachines,
+  listTemplates,
   pairDevice,
   rpc,
   wsUrl,
@@ -23,9 +25,11 @@ import {
   terminalTitle,
   type AppSpacesResponse,
   type EventParams,
+  type MachineInfo,
   type MeResponse,
   type PaneInfo,
   type PushStatusResponse,
+  type TemplateInfo,
   type TerminalRecord,
 } from "./types";
 
@@ -153,6 +157,8 @@ export default function App() {
   const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
   const [browserSubscribed, setBrowserSubscribed] = useState(false);
   const [appSpaces, setAppSpaces] = useState<AppSpacesResponse | null>(null);
+  const [templates, setTemplates] = useState<TemplateInfo[]>([]);
+  const [machines, setMachines] = useState<MachineInfo[]>([]);
   const [sheetTarget, setSheetTarget] = useState<SheetTarget | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<
     | { kind: "pane"; title: string; address: string; paneInfo: PaneInfo }
@@ -194,6 +200,12 @@ export default function App() {
     } else {
       runViewTransition(() => setSelected(null), "back");
     }
+  }, []);
+
+  const switchTerminal = useCallback((address: string) => {
+    haptic(8);
+    setSelected(address);
+    history.replaceState({ herdrTerminal: address }, "", historyPath());
   }, []);
 
   const loadMe = useCallback(async () => {
@@ -419,12 +431,24 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [confirmDelete, deleting]);
 
+  const loadCoreCatalog = useCallback(async () => {
+    const [tpls, machs] = await Promise.all([listTemplates(), listMachines()]);
+    setTemplates(tpls);
+    setMachines(machs);
+  }, []);
+
+  useEffect(() => {
+    if (phase !== "app") return;
+    void loadCoreCatalog();
+  }, [phase, loadCoreCatalog]);
+
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const [result] = await Promise.all([
         rpc<{ terminals: TerminalRecord[] }>("terminal.list", { all: true }),
         loadAppSpaces(),
+        loadCoreCatalog(),
       ]);
       const next: Record<string, TerminalRecord> = {};
       for (const t of result.terminals ?? []) next[t.address] = t;
@@ -435,7 +459,7 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadAppSpaces]);
+  }, [loadAppSpaces, loadCoreCatalog]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -736,7 +760,25 @@ export default function App() {
   const current = selected ? terminals[selected] : undefined;
   const liveCount = useMemo(() => allList.filter((t) => t.state === "live").length, [allList]);
   const finishedCount = allList.length - liveCount;
-  const blockedCount = useMemo(() => allList.filter((t) => statusBadge(t).tone === "blocked").length, [allList]);
+  const blockedList = useMemo(
+    () =>
+      allList
+        .filter((t) => t.state === "live" && statusBadge(t).tone === "blocked")
+        .sort((a, b) => (a.status_ms ?? 0) - (b.status_ms ?? 0) || a.address.localeCompare(b.address)),
+    [allList],
+  );
+  const blockedCount = blockedList.length;
+  const otherBlocked = useMemo(
+    () => (current ? blockedList.filter((t) => t.address !== current.address) : blockedList),
+    [blockedList, current],
+  );
+  const fallbackFolders = useMemo(
+    () =>
+      allList
+        .map((t) => t.foreground?.cwd ?? t.cwd)
+        .filter((c): c is string => Boolean(c && c.trim())),
+    [allList],
+  );
 
   const executeDelete = async () => {
     if (!confirmDelete || deleting) return;
@@ -923,7 +965,6 @@ export default function App() {
                 <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
                 <path d="M13.73 21a2 2 0 0 1-3.46 0" />
               </svg>
-              {pushStatus?.subscribed && browserSubscribed && <span className="bell-dot" />}
             </button>
             <button
               type="button"
@@ -939,22 +980,20 @@ export default function App() {
               </svg>
             </button>
           </div>
-          {appSpaces?.available && (
-            <button
-              type="button"
-              className="icon-button add-space-btn"
-              onClick={() => {
-                haptic(6);
-                setSheetTarget({ kind: "space" });
-              }}
-              aria-label="New space"
-              title="New space"
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </button>
-          )}
+          <button
+            type="button"
+            className="icon-button add-space-btn"
+            onClick={() => {
+              haptic(6);
+              setSheetTarget({ kind: appSpaces?.available ? "space" : "terminal" });
+            }}
+            aria-label={appSpaces?.available ? "New space or terminal" : "New terminal"}
+            title={appSpaces?.available ? "New space or terminal" : "New terminal"}
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -1295,6 +1334,9 @@ export default function App() {
           key={current.address}
           terminal={current}
           paneInfo={appSpaces?.available ? paneMap[current.address] : undefined}
+          nextBlocked={otherBlocked[0]}
+          otherBlockedCount={otherBlocked.length}
+          onSwitchTerminal={switchTerminal}
           onBack={closeTerminal}
           onPaneClosed={() => void refresh()}
         />
@@ -1302,9 +1344,13 @@ export default function App() {
     )}
     <SpacePaneSheet
       target={sheetTarget}
+      appAvailable={Boolean(appSpaces?.available)}
       spaces={spaces}
       recent={appSpaces?.recent ?? []}
+      fallbackFolders={fallbackFolders}
       agents={appSpaces?.agents ?? []}
+      templates={templates}
+      machines={machines}
       onClose={() => setSheetTarget(null)}
       onCreated={handleCreatedTerminal}
       onRequestCloseSpace={(spaceId, spaceName, paneCount) => {

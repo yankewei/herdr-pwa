@@ -4,8 +4,10 @@ mod app;
 mod config;
 mod core;
 mod push;
+mod relay;
 mod server;
 mod service;
+mod setup;
 mod state;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -55,10 +57,22 @@ enum Cmd {
     },
     /// Revoke a paired device by id or id prefix.
     Revoke { device: String },
-    /// Start or stop the bridge in the background.
+    /// Start, stop, or configure OS auto-start for the background bridge.
     Service {
         #[command(subcommand)]
         action: ServiceCmd,
+    },
+    /// Install the Herdr app mod, configure the relay, and enable background auto-start.
+    Setup {
+        /// Cloudflare Worker relay URL (e.g. https://herdr-pwa.example.workers.dev). Pass "" to disable.
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Start in the background without installing a LaunchAgent / systemd auto-start service.
+        #[arg(long)]
+        no_autostart: bool,
+        /// Skip installing the embedded Herdr app mod.
+        #[arg(long)]
+        no_mod: bool,
     },
 }
 
@@ -66,6 +80,10 @@ enum Cmd {
 enum ServiceCmd {
     Start,
     Stop,
+    /// Install and start login auto-start (LaunchAgent on macOS, systemd user service on Linux).
+    Install,
+    /// Remove login auto-start and stop the bridge.
+    Uninstall,
 }
 
 #[tokio::main]
@@ -142,8 +160,40 @@ async fn run() -> Result<()> {
                     service::start_service(cli.config.as_deref(), &config_path, &config, &state_dir).await?
                 }
                 ServiceCmd::Stop => service::stop_service(&config_path, &config, &state_dir).await?,
+                ServiceCmd::Install => {
+                    setup::install_autostart(cli.config.as_deref(), &config_path, &config, &state_dir).await?
+                }
+                ServiceCmd::Uninstall => setup::uninstall_autostart(&config_path, &config, &state_dir).await?,
             };
             print_json(&status)
+        }
+        Cmd::Setup { relay_url, no_autostart, no_mod } => {
+            if let Some(url) = relay_url.as_deref() {
+                setup::upsert_relay_url(&config_path, url)?;
+            }
+            let (config, config_path) = config::Config::load(cli.config.as_deref())?;
+            if !no_mod {
+                let app_home = setup::herdr_app_home();
+                let (mod_path, backup) = setup::install_mod(&app_home)?;
+                if let Some(backup_path) = backup {
+                    println!("Backed up existing mod to {}", backup_path.display());
+                }
+                println!("Installed Herdr app mod at {}", mod_path.display());
+            }
+            let status = if no_autostart {
+                service::start_service(cli.config.as_deref(), &config_path, &config, &state_dir).await?
+            } else {
+                setup::install_autostart(cli.config.as_deref(), &config_path, &config, &state_dir).await?
+            };
+            println!("herdr-bridge is running.");
+            if let Some(https_url) = status["https_url"].as_str() {
+                println!("HTTPS URL: {https_url}");
+            }
+            if let Some(lan_url) = status["lan_url"].as_str() {
+                println!("Wi-Fi URL: {lan_url}");
+            }
+            println!("Next: open Herdr -> Cmd/Ctrl+Shift+P -> Herdr PWA -> Pair a device.");
+            Ok(())
         }
     }
 }

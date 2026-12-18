@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { resolveAgentIconByKey } from "./agentIcons";
-import { createPaneApi, createSpaceApi, describeError } from "./api";
+import { createPaneApi, createSpaceApi, describeError, runTerminalApi } from "./api";
 import { shortenPath } from "./grouping";
 import { haptic } from "./native";
-import type { AgentPreset, AppRecentFolder, AppSpace } from "./types";
+import type { AgentPreset, AppRecentFolder, AppSpace, MachineInfo, TemplateInfo } from "./types";
 
 export type SheetTarget =
   | { kind: "space" }
+  | { kind: "terminal" }
   | {
       kind: "pane";
       spaceId: string;
@@ -18,15 +19,20 @@ export type SheetTarget =
 
 interface Props {
   target: SheetTarget | null;
+  appAvailable: boolean;
   spaces: AppSpace[];
   recent: AppRecentFolder[];
+  fallbackFolders?: string[];
   agents: AgentPreset[];
+  templates: TemplateInfo[];
+  machines: MachineInfo[];
   onClose: () => void;
   onCreated: (terminal?: string) => void;
   onRequestCloseSpace?: (spaceId: string, spaceName: string, paneCount: number) => void;
 }
 
 type PaneMode = "split-right" | "split-down" | "tab";
+type LaunchMode = "space" | "terminal";
 
 function splitCommandLine(input: string): string[] {
   const out: string[] = [];
@@ -65,17 +71,26 @@ function splitCommandLine(input: string): string[] {
   return out;
 }
 
+const TEMPLATE_PREFIX = "tpl:";
+
 export default function SpacePaneSheet({
   target,
+  appAvailable,
   spaces,
   recent,
+  fallbackFolders = [],
   agents,
+  templates,
+  machines,
   onClose,
   onCreated,
   onRequestCloseSpace,
 }: Props) {
+  const [launchMode, setLaunchMode] = useState<LaunchMode>("space");
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
+  const [machine, setMachine] = useState("");
+  const [keepAlive, setKeepAlive] = useState(true);
   const [paneMode, setPaneMode] = useState<PaneMode>("split-right");
   const [presetKey, setPresetKey] = useState<string>("shell");
   const [customCmd, setCustomCmd] = useState("");
@@ -97,13 +112,18 @@ export default function SpacePaneSheet({
   } | null>(null);
 
   const open = target != null;
-  const isSpace = target?.kind === "space";
+  const isPane = target?.kind === "pane";
+  const isSpace = !isPane && launchMode === "space" && appAvailable;
+  const isHeadless = !isPane && !isSpace;
   const canSplit = target?.kind === "pane" && Boolean(target.primaryPaneId);
 
   useEffect(() => {
     if (!target) return;
+    setLaunchMode(target.kind === "space" && appAvailable ? "space" : "terminal");
     setName("");
     setFolder("");
+    setMachine("");
+    setKeepAlive(true);
     setPresetKey("shell");
     setCustomCmd("");
     setTask("");
@@ -114,7 +134,7 @@ export default function SpacePaneSheet({
     }
     const timer = window.setTimeout(() => closeRef.current?.focus({ preventScroll: true }), 60);
     return () => window.clearTimeout(timer);
-  }, [target]);
+  }, [target, appAvailable]);
 
   useEffect(() => {
     if (!open) return;
@@ -143,14 +163,20 @@ export default function SpacePaneSheet({
     };
     for (const r of recent) push(r.folder);
     for (const s of spaces) push(s.folder);
+    for (const f of fallbackFolders) push(f);
     return list.slice(0, 6);
-  }, [recent, spaces]);
+  }, [recent, spaces, fallbackFolders]);
 
   const installedAgents = useMemo(() => agents.filter((a) => a.installed), [agents]);
   const selectedAgent = useMemo(
     () => installedAgents.find((a) => a.key === presetKey) ?? null,
     [installedAgents, presetKey],
   );
+  const selectedTemplate = useMemo(() => {
+    if (!presetKey.startsWith(TEMPLATE_PREFIX)) return null;
+    const tplName = presetKey.slice(TEMPLATE_PREFIX.length);
+    return templates.find((t) => t.name === tplName) ?? null;
+  }, [presetKey, templates]);
 
   const onHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -232,6 +258,9 @@ export default function SpacePaneSheet({
 
   const resolveArgv = (): string[] | undefined => {
     if (presetKey === "shell") return undefined;
+    if (selectedTemplate) {
+      return task.trim() ? [selectedTemplate.name, task.trim()] : [selectedTemplate.name];
+    }
     if (presetKey === "custom") {
       const parsed = splitCommandLine(customCmd);
       return parsed.length > 0 ? parsed : undefined;
@@ -239,7 +268,10 @@ export default function SpacePaneSheet({
     return selectedAgent?.argv;
   };
 
-  const showTaskField = (isSpace || paneMode === "tab") && presetKey !== "shell";
+  // Templates always launch directly through herdr-core `terminal.run`, which expands
+  // the template command and sends its body + task as the first message.
+  const willRunViaCore = isHeadless || Boolean(selectedTemplate);
+  const showTaskField = Boolean(selectedTemplate) || (!willRunViaCore && (isSpace || paneMode === "tab") && presetKey !== "shell");
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -253,16 +285,20 @@ export default function SpacePaneSheet({
     setError(null);
     const argv = resolveArgv();
     try {
-      if (target.kind === "space") {
-        const res = await createSpaceApi({
+      if (willRunViaCore) {
+        const isShellLine =
+          presetKey === "custom" &&
+          /[|&;<>()$`]/.test(customCmd);
+        const res = await runTerminalApi({
+          argv: isShellLine ? undefined : argv,
+          line: isShellLine ? customCmd.trim() : undefined,
+          cwd: folder.trim() || undefined,
           name: name.trim() || undefined,
-          folder: folder.trim() || undefined,
-          argv,
-          task: showTaskField && task.trim() ? task.trim() : undefined,
-          focus: false,
+          on: machine || undefined,
+          keep: keepAlive,
         });
-        onCreated(res.terminal);
-      } else {
+        onCreated(res.address);
+      } else if (target.kind === "pane") {
         const res = await createPaneApi({
           space: target.spaceId,
           pane: paneMode === "tab" ? undefined : (target.primaryPaneId ?? undefined),
@@ -274,12 +310,40 @@ export default function SpacePaneSheet({
           focus: false,
         });
         onCreated(res.terminal);
+      } else {
+        const res = await createSpaceApi({
+          name: name.trim() || undefined,
+          folder: folder.trim() || undefined,
+          argv,
+          task: showTaskField && task.trim() ? task.trim() : undefined,
+          machine: machine || undefined,
+          focus: false,
+        });
+        onCreated(res.terminal);
       }
     } catch (err) {
       setError(describeError(err));
       setSubmitting(false);
     }
   };
+
+  const titleText = isPane
+    ? `Add Pane · ${target.spaceName}`
+    : willRunViaCore
+      ? selectedTemplate
+        ? `Run Template · ${selectedTemplate.name}`
+        : "New Terminal"
+      : "New Space";
+
+  const subtitleText = isPane
+    ? target.spaceFolder
+      ? shortenPath(target.spaceFolder)
+      : "Open a split or tab in this space"
+    : willRunViaCore
+      ? selectedTemplate
+        ? selectedTemplate.description || `Starts via herdr-core (${selectedTemplate.command})`
+        : "Launch directly in herdr-core (works even without the desktop window)"
+      : "Create a new Herdr space and launch its first pane";
 
   return (
     <div className="sheet-backdrop" role="presentation" onClick={() => !submitting && onClose()}>
@@ -308,14 +372,8 @@ export default function SpacePaneSheet({
           onPointerCancel={(e) => finishDrag(e, true)}
         >
           <div>
-            <h2 id="space-pane-sheet-title">{isSpace ? "New Space" : `Add Pane · ${target.spaceName}`}</h2>
-            <div className="sheet-sub">
-              {isSpace
-                ? "Create a new Herdr space and launch its first pane"
-                : target.spaceFolder
-                  ? shortenPath(target.spaceFolder)
-                  : "Open a split or tab in this space"}
-            </div>
+            <h2 id="space-pane-sheet-title">{titleText}</h2>
+            <div className="sheet-sub">{subtitleText}</div>
           </div>
           <button
             ref={closeRef}
@@ -332,7 +390,37 @@ export default function SpacePaneSheet({
         </div>
 
         <form className="sheet-form" onSubmit={(e) => void submit(e)}>
-          {!isSpace && (
+          {!isPane && appAvailable && (
+            <div className="form-field">
+              <div className="segment-group" role="group" aria-label="Launch destination">
+                <button
+                  type="button"
+                  className={`segment-btn ${launchMode === "space" && !selectedTemplate ? "active" : ""}`}
+                  disabled={submitting}
+                  onClick={() => {
+                    haptic(5);
+                    setLaunchMode("space");
+                    if (selectedTemplate) setPresetKey("shell");
+                  }}
+                >
+                  Herdr Space
+                </button>
+                <button
+                  type="button"
+                  className={`segment-btn ${launchMode === "terminal" || Boolean(selectedTemplate) ? "active" : ""}`}
+                  disabled={submitting}
+                  onClick={() => {
+                    haptic(5);
+                    setLaunchMode("terminal");
+                  }}
+                >
+                  Core / Template
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isPane && (
             <div className="form-field">
               <div className="push-section-label">Placement</div>
               <div className="segment-group" role="group" aria-label="Pane placement">
@@ -369,6 +457,33 @@ export default function SpacePaneSheet({
                 >
                   New Tab
                 </button>
+              </div>
+            </div>
+          )}
+
+          {!isPane && templates.length > 0 && (
+            <div className="form-field">
+              <div className="push-section-label">Templates</div>
+              <div className="preset-grid">
+                {templates.map((tpl) => {
+                  const key = `${TEMPLATE_PREFIX}${tpl.name}`;
+                  return (
+                    <button
+                      key={tpl.name}
+                      type="button"
+                      className={`preset-chip ${presetKey === key ? "active" : ""}`}
+                      disabled={submitting}
+                      title={tpl.description || tpl.command}
+                      onClick={() => {
+                        haptic(5);
+                        setPresetKey(key);
+                      }}
+                    >
+                      <span className="preset-glyph" aria-hidden="true">✦</span>
+                      <span>{tpl.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -447,7 +562,40 @@ export default function SpacePaneSheet({
             )}
           </div>
 
-          {(isSpace || paneMode === "tab") && (
+          {!isPane && machines.length > 0 && (
+            <div className="form-field">
+              <div className="push-section-label">Machine</div>
+              <div className="folder-chips">
+                <button
+                  type="button"
+                  className={`folder-chip ${machine === "" ? "active" : ""}`}
+                  disabled={submitting}
+                  onClick={() => {
+                    haptic(4);
+                    setMachine("");
+                  }}
+                >
+                  This computer
+                </button>
+                {machines.map((m) => (
+                  <button
+                    key={m.name}
+                    type="button"
+                    className={`folder-chip ${machine === m.name ? "active" : ""}`}
+                    disabled={submitting}
+                    onClick={() => {
+                      haptic(4);
+                      setMachine(m.name);
+                    }}
+                  >
+                    {m.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(!isPane || paneMode === "tab") && (
             <>
               <div className="form-field">
                 <label className="push-section-label" htmlFor="sp-folder-input">
@@ -459,7 +607,7 @@ export default function SpacePaneSheet({
                   value={folder}
                   onChange={(e) => setFolder(e.target.value)}
                   placeholder={
-                    !isSpace && target.spaceFolder
+                    isPane && target.spaceFolder
                       ? shortenPath(target.spaceFolder) ?? target.spaceFolder
                       : "~/Documents/github/my-project"
                   }
@@ -491,14 +639,14 @@ export default function SpacePaneSheet({
 
               <div className="form-field">
                 <label className="push-section-label" htmlFor="sp-name-input">
-                  {isSpace ? "Space name (optional)" : "Tab name (optional)"}
+                  {isPane ? "Tab name (optional)" : willRunViaCore ? "Terminal name (optional)" : "Space name (optional)"}
                 </label>
                 <input
                   id="sp-name-input"
                   className="sheet-input"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={isSpace ? "Auto from folder" : "Auto number"}
+                  placeholder={isPane ? "Auto number" : willRunViaCore ? "e.g. api-dev (a-z 0-9 - _)" : "Auto from folder"}
                   autoCorrect="off"
                   disabled={submitting}
                 />
@@ -509,7 +657,7 @@ export default function SpacePaneSheet({
           {showTaskField && (
             <div className="form-field">
               <label className="push-section-label" htmlFor="sp-task-input">
-                Initial prompt (optional)
+                {selectedTemplate ? "Task prompt (optional)" : "Initial prompt (optional)"}
               </label>
               <input
                 id="sp-task-input"
@@ -522,6 +670,24 @@ export default function SpacePaneSheet({
             </div>
           )}
 
+          {willRunViaCore && (
+            <label className="sheet-toggle-row">
+              <div>
+                <div className="sheet-toggle-title">Keep terminal alive</div>
+                <div className="sheet-toggle-sub">Recover in place if the process or host disconnects</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={keepAlive}
+                onChange={(e) => {
+                  haptic(4);
+                  setKeepAlive(e.target.checked);
+                }}
+                disabled={submitting}
+              />
+            </label>
+          )}
+
           {error && (
             <div className="notice error" role="alert">
               {error}
@@ -530,9 +696,21 @@ export default function SpacePaneSheet({
 
           <div className="sheet-footer sheet-submit-row">
             <button type="submit" className="primary sheet-submit-btn" disabled={submitting}>
-              {submitting ? (isSpace ? "Creating space…" : "Opening pane…") : isSpace ? "Create Space" : "Add Pane"}
+              {submitting
+                ? isPane
+                  ? "Opening pane…"
+                  : willRunViaCore
+                    ? "Starting terminal…"
+                    : "Creating space…"
+                : isPane
+                  ? "Add Pane"
+                  : willRunViaCore
+                    ? selectedTemplate
+                      ? `Run ${selectedTemplate.name}`
+                      : "Start Terminal"
+                    : "Create Space"}
             </button>
-            {!isSpace && onRequestCloseSpace && (
+            {isPane && onRequestCloseSpace && (
               <button
                 type="button"
                 className="ghost sheet-danger-btn"

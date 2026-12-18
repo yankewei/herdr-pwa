@@ -150,6 +150,36 @@ export interface PaneCreateResult {
   terminal?: string;
 }
 
+export interface TemplateInfo {
+  name: string;
+  description: string;
+  command: string;
+  error?: string | null;
+}
+
+export interface MachineInfo {
+  name: string;
+  target: string;
+  id: string;
+  host: string;
+  version: string;
+  session?: string | null;
+  temporary?: boolean;
+  via?: boolean;
+}
+
+export interface PutResult {
+  path: string;
+  bytes: number;
+}
+
+export interface RunResult {
+  address: string;
+  name?: string | null;
+  cwd?: string;
+  state?: string;
+}
+
 /** Event notification params as delivered by herdr-core. */
 export interface EventParams {
   seq: number;

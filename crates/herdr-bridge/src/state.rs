@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,6 +65,8 @@ pub struct Persisted {
     pub pairing: Option<Pairing>,
     #[serde(default)]
     pub vapid: Option<VapidKeys>,
+    #[serde(default)]
+    pub relay_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,6 +245,43 @@ fn save_unlocked(dir: &Path, state: &Persisted) -> Result<()> {
         return Err(err).with_context(|| format!("replace {}", path.display()));
     }
     Ok(())
+}
+
+/// Return the persisted relay secret, generating and saving a new 32-byte
+/// base64url secret if none exists yet.
+pub fn ensure_relay_secret(dir: &Path) -> Result<String> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    if let Some(secret) = state.relay_secret.as_deref().filter(|s| s.len() >= 32) {
+        return Ok(secret.to_string());
+    }
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill(&mut raw);
+    let secret = URL_SAFE_NO_PAD.encode(raw);
+    state.relay_secret = Some(secret.clone());
+    save_unlocked(dir, &state)?;
+    Ok(secret)
+}
+
+/// Deterministically derive the public 22-char bridge ID from `relay_secret`.
+/// Matches the Cloudflare Worker's `deriveBridgeId` helper.
+pub fn derive_bridge_id(secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"herdr-bridge-v1:");
+    hasher.update(secret.as_bytes());
+    let digest = hasher.finalize();
+    URL_SAFE_NO_PAD.encode(&digest[..16])
+}
+
+/// Hash a pairing code for lookup in the Worker's short-lived `PairIndex`.
+/// Matches the Cloudflare Worker's `hashPairCode` helper.
+pub fn hash_pairing_code(code: &str) -> String {
+    let normalized = normalize_code(code);
+    let mut hasher = Sha256::new();
+    hasher.update(b"herdr-pair-v1:");
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn list_devices(dir: &Path) -> Result<Vec<DeviceView>> {
@@ -632,6 +672,7 @@ mod tests {
             ],
             pairing: None,
             vapid: None,
+            relay_secret: None,
         };
         save_unlocked(&dir, &state).unwrap();
         assert!(revoke(&dir, "ab").is_err());
@@ -683,6 +724,24 @@ mod tests {
         // Invalid endpoint is rejected.
         let bad = PushSubscription { endpoint: "http://insecure.example/push".into(), ..sub };
         assert!(upsert_push_subscription(&dir, &device.id, bad, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_secret_persists_and_hashes_match_worker_contract() {
+        let dir = temp_dir("relay");
+        let s1 = ensure_relay_secret(&dir).unwrap();
+        let s2 = ensure_relay_secret(&dir).unwrap();
+        assert_eq!(s1, s2);
+        assert!(s1.len() >= 40);
+
+        let id = derive_bridge_id(&s1);
+        assert_eq!(id.len(), 22);
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+
+        assert_eq!(hash_pairing_code("abcd-1234"), hash_pairing_code("ABCD1234"));
+        assert_eq!(hash_pairing_code("ABCD-1234").len(), 64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

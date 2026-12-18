@@ -1,6 +1,10 @@
 target/
+.cloudflare/
 web/node_modules/
 web/dist/
+worker/node_modules/
+worker/.cloudflare/
+worker/dist/
 mods/*/gpui-kit.d.ts
 .DS_Store
 *.log

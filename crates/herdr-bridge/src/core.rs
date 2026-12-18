@@ -13,6 +13,7 @@ pub const MAX_PAYLOAD: usize = 16 << 20;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const PUT_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
@@ -93,7 +94,8 @@ pub async fn call(config: &Config, method: &str, params: Value) -> Result<Value,
     let mut stream = connect(config).await?;
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let line = format!("{request}\n");
-    tokio::time::timeout(RPC_TIMEOUT, async {
+    let timeout = if method == "terminal.put" { PUT_RPC_TIMEOUT } else { RPC_TIMEOUT };
+    tokio::time::timeout(timeout, async {
         stream.write_all(line.as_bytes()).await.map_err(io_err)?;
         let mut reader = BufReader::new(stream);
         let mut reply = String::new();
@@ -245,6 +247,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "terminal.rm"
             | "terminal.keep"
             | "terminal.label"
+            | "terminal.put"
             | "terminal.run"
             | "templates.list"
             | "machine.list"
@@ -282,6 +285,7 @@ mod tests {
     fn allowlist_permits_only_expected_methods() {
         assert!(allowed_method("terminal.list"));
         assert!(allowed_method("terminal.send"));
+        assert!(allowed_method("terminal.put"));
         assert!(!allowed_method("server.stop"));
         assert!(!allowed_method("hello"));
     }

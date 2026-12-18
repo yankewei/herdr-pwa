@@ -100,6 +100,7 @@ export async function requestScreenWakeLock(): Promise<WakeLockSentinelLike | nu
 
 const WAKE_LOCK_STORAGE_KEY = "herdr:wake-lock";
 const TERM_FONT_SIZE_STORAGE_KEY = "herdr:term-font-size";
+const OBSERVE_ONLY_STORAGE_KEY = "herdr:observe-only";
 
 export const MIN_TERM_FONT_SIZE = 9;
 export const MAX_TERM_FONT_SIZE = 18;
@@ -149,6 +150,24 @@ export function getSavedWakeLockPref(): boolean {
 export function saveWakeLockPref(enabled: boolean) {
   try {
     window.localStorage.setItem(WAKE_LOCK_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage errors in private browsing.
+  }
+}
+
+export function getSavedObserveOnlyPref(): boolean {
+  try {
+    const raw = window.localStorage.getItem(OBSERVE_ONLY_STORAGE_KEY);
+    if (raw === "1" || raw === "true") return true;
+  } catch {
+    // Ignore storage errors in private browsing.
+  }
+  return false;
+}
+
+export function saveObserveOnlyPref(enabled: boolean) {
+  try {
+    window.localStorage.setItem(OBSERVE_ONLY_STORAGE_KEY, enabled ? "1" : "0");
   } catch {
     // Ignore storage errors in private browsing.
   }

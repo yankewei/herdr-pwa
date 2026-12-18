@@ -10,6 +10,7 @@ export default class HerdrPwa extends View {
     this.pairing = null;
     this.showPairing = false;
     this.qrMode = "lan";
+    this.qrModePinned = false;
     this.busy = null;
     this.refreshing = false;
     this.loadGen = 0;
@@ -70,7 +71,10 @@ export default class HerdrPwa extends View {
     if (gen !== this.loadGen) return;
     // Keep loaded information only while it belongs to a live bridge.
     if (!status.running) {
-      this.status = status;
+      if (!this.qrModePinned && status.https_url) {
+      this.qrMode = "public";
+    }
+    this.status = status;
       this.devices = [];
       this.pairing = null;
       this.showPairing = false;
@@ -91,6 +95,9 @@ export default class HerdrPwa extends View {
         // Code was consumed by a phone; hide the pairing panel cleanly.
         this.showPairing = false;
       }
+    }
+    if (!this.qrModePinned && status.https_url) {
+      this.qrMode = "public";
     }
     this.status = status;
     this.devices = devices.devices;
@@ -152,6 +159,7 @@ export default class HerdrPwa extends View {
 
   switchQrMode(mode, cx) {
     if (this.busy || this.qrMode === mode) return;
+    this.qrModePinned = true;
     this.qrMode = mode;
     this.action(this.codeArgs(["--existing"]), cx);
   }
@@ -197,7 +205,11 @@ export default class HerdrPwa extends View {
             ? "Runs in the background. Stop ends it."
             : "Started in a terminal. Stop it there."))
           .when(Boolean(lanUrl), (el) => el.child(div().text_size(12).text_color(t.muted).child(`Wi-Fi: ${lanUrl}`)))
-          .when(Boolean(httpsUrl), (el) => el.child(div().text_size(12).text_color(t.muted).child(`HTTPS: ${httpsUrl}`)))
+          .when(Boolean(httpsUrl), (el) => el.child(div().text_size(12).text_color(t.muted).child(
+            this.status.public_source === "relay"
+              ? `HTTPS: ${httpsUrl} (${this.status.relay_connected ? "relay connected" : "connecting…"})`
+              : `HTTPS: ${httpsUrl}`,
+          )))
           .child(button("pwa-pair", pair ? "New pairing code" : "Pair a device", (cx) => this.action(this.codeArgs(["--new"]), cx))))
         .when(Boolean(pair), (el) => el.child(v_flex().items_center().gap(10).py(12)
           .when(!expired && hasBothUrls, (qr) => qr.child(h_flex().gap(8)
