@@ -1,5 +1,6 @@
 //! HTTP and WebSocket server: pairing, JSON-RPC proxy, events and terminal attach.
 
+use crate::app::{self, PaneCloseRequest, PaneNewRequest, SpaceCloseRequest, SpaceNewRequest};
 use crate::config::{self, Config};
 use crate::core::{self, ApiError, Frame};
 use crate::push::{self, PushService, VisibilityTracker};
@@ -87,6 +88,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pair", post(pair))
         .route("/api/me", get(me))
         .route("/api/rpc", post(rpc))
+        .route("/api/app/spaces", get(app_spaces))
+        .route("/api/app/space/new", post(app_space_new))
+        .route("/api/app/space/close", post(app_space_close))
+        .route("/api/app/pane/new", post(app_pane_new))
+        .route("/api/app/pane/close", post(app_pane_close))
         .route("/api/push/status", get(push_status))
         .route("/api/push/subscribe", post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
@@ -401,6 +407,66 @@ async fn push_test(State(st): State<AppState>, headers: HeaderMap) -> Response {
     match st.push.send_test(&device.id).await {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => error_response(StatusCode::BAD_GATEWAY, ApiError::internal(err.to_string())),
+    }
+}
+
+fn app_error_status(err: &ApiError) -> StatusCode {
+    match err.kind.as_str() {
+        "invalid" => StatusCode::BAD_REQUEST,
+        "unavailable" | "unsupported" => StatusCode::SERVICE_UNAVAILABLE,
+        "app_error" => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn app_spaces(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authenticate(&st, &headers).await {
+        return response;
+    }
+    Json(app::list_spaces().await).into_response()
+}
+
+async fn app_space_new(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<SpaceNewRequest>) -> Response {
+    if let Err(response) = authenticate(&st, &headers).await {
+        return response;
+    }
+    match app::space_new(req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error_response(app_error_status(&err), err),
+    }
+}
+
+async fn app_space_close(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SpaceCloseRequest>,
+) -> Response {
+    if let Err(response) = authenticate(&st, &headers).await {
+        return response;
+    }
+    match app::space_close(req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error_response(app_error_status(&err), err),
+    }
+}
+
+async fn app_pane_new(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<PaneNewRequest>) -> Response {
+    if let Err(response) = authenticate(&st, &headers).await {
+        return response;
+    }
+    match app::pane_new(req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error_response(app_error_status(&err), err),
+    }
+}
+
+async fn app_pane_close(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<PaneCloseRequest>) -> Response {
+    if let Err(response) = authenticate(&st, &headers).await {
+        return response;
+    }
+    match app::pane_close(req).await {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error_response(app_error_status(&err), err),
     }
 }
 

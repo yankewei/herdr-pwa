@@ -99,6 +99,42 @@ export async function requestScreenWakeLock(): Promise<WakeLockSentinelLike | nu
 }
 
 const WAKE_LOCK_STORAGE_KEY = "herdr:wake-lock";
+const TERM_FONT_SIZE_STORAGE_KEY = "herdr:term-font-size";
+
+export const MIN_TERM_FONT_SIZE = 9;
+export const MAX_TERM_FONT_SIZE = 18;
+
+export function defaultTerminalFontSize(): number {
+  if (typeof window !== "undefined" && window.innerWidth < 390) return 12;
+  return 13;
+}
+
+export function clampTerminalFontSize(size: number): number {
+  return Math.max(MIN_TERM_FONT_SIZE, Math.min(MAX_TERM_FONT_SIZE, Math.round(size)));
+}
+
+export function getSavedTerminalFontSize(): number {
+  try {
+    const raw = window.localStorage.getItem(TERM_FONT_SIZE_STORAGE_KEY);
+    if (raw != null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= MIN_TERM_FONT_SIZE && parsed <= MAX_TERM_FONT_SIZE) {
+        return Math.round(parsed);
+      }
+    }
+  } catch {
+    // Ignore storage errors in private browsing.
+  }
+  return defaultTerminalFontSize();
+}
+
+export function saveTerminalFontSize(size: number) {
+  try {
+    window.localStorage.setItem(TERM_FONT_SIZE_STORAGE_KEY, String(clampTerminalFontSize(size)));
+  } catch {
+    // Ignore storage errors in private browsing.
+  }
+}
 
 export function getSavedWakeLockPref(): boolean {
   try {

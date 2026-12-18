@@ -81,6 +81,75 @@ export interface PushTestResponse {
   errors?: string[];
 }
 
+export interface AppPaneTerminal {
+  terminal: string;
+  pane: string;
+  status?: string | null;
+  app?: string | null;
+  name?: string | null;
+}
+
+export interface AppTab {
+  id: string;
+  name: string;
+  active?: boolean;
+  settled?: boolean;
+  terminals: AppPaneTerminal[];
+}
+
+export interface AppSpace {
+  id: string;
+  name: string;
+  folder?: string | null;
+  machine?: string | null;
+  active?: boolean;
+  tabs: AppTab[];
+}
+
+export interface AppRecentFolder {
+  name?: string;
+  folder: string;
+}
+
+export interface AgentPreset {
+  key: string;
+  label: string;
+  argv: string[];
+  installed: boolean;
+}
+
+export interface AppSpacesResponse {
+  available: boolean;
+  spaces: AppSpace[];
+  recent: AppRecentFolder[];
+  agents: AgentPreset[];
+}
+
+export interface PaneInfo {
+  paneId: string;
+  tabId: string;
+  tabName?: string;
+  spaceId: string;
+  spaceName: string;
+  spaceFolder?: string | null;
+  spaceMachine?: string | null;
+  isOnlyPaneInSpace: boolean;
+}
+
+export interface SpaceCreateResult {
+  space?: string;
+  tab?: string;
+  pane?: string;
+  terminal?: string;
+}
+
+export interface PaneCreateResult {
+  space?: string;
+  tab?: string;
+  pane?: string;
+  terminal?: string;
+}
+
 /** Event notification params as delivered by herdr-core. */
 export interface EventParams {
   seq: number;

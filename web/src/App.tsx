@@ -1,17 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AgentIcon from "./AgentIcon";
-import { describeError, getMe, getPushStatus, pairDevice, rpc, wsUrl } from "./api";
-import { groupTerminalsByProject, projectAvatar, projectToneIndex, visibleLabels } from "./grouping";
+import {
+  closePaneApi,
+  closeSpaceApi,
+  describeError,
+  getAppSpaces,
+  getMe,
+  getPushStatus,
+  pairDevice,
+  rpc,
+  wsUrl,
+} from "./api";
+import { buildPaneMap, groupTerminalsByProject, projectAvatar, projectToneIndex, visibleLabels } from "./grouping";
 import { haptic, runViewTransition, setAppBadge, type BeforeInstallPromptEvent } from "./native";
 import { getBrowserSubscription } from "./push";
 import PushPanel from "./PushPanel";
+import SpacePaneSheet, { type SheetTarget } from "./SpacePaneSheet";
 import TerminalView from "./TerminalView";
 import {
   statusBadge,
   terminalSubtitle,
   terminalTitle,
+  type AppSpacesResponse,
   type EventParams,
   type MeResponse,
+  type PaneInfo,
   type PushStatusResponse,
   type TerminalRecord,
 } from "./types";
@@ -139,6 +152,16 @@ export default function App() {
   const [pushOpen, setPushOpen] = useState(false);
   const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
   const [browserSubscribed, setBrowserSubscribed] = useState(false);
+  const [appSpaces, setAppSpaces] = useState<AppSpacesResponse | null>(null);
+  const [sheetTarget, setSheetTarget] = useState<SheetTarget | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<
+    | { kind: "pane"; title: string; address: string; paneInfo: PaneInfo }
+    | { kind: "space"; spaceId: string; spaceName: string; paneCount: number }
+    | { kind: "rm-terminal"; title: string; address: string }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
+  const appSpacesTimerRef = useRef<number | null>(null);
   const pairAttempted = useRef(false);
   const pendingTerminal = useRef<string | null>(null);
   const listRef = useRef<HTMLElement | null>(null);
@@ -225,6 +248,9 @@ export default function App() {
       setMe(null);
       setSelected(null);
       setPushOpen(false);
+      setSheetTarget(null);
+      setConfirmDelete(null);
+      setAppSpaces(null);
     };
     window.addEventListener("herdr-unauthorized", onUnauthorized);
     return () => window.removeEventListener("herdr-unauthorized", onUnauthorized);
@@ -346,20 +372,60 @@ export default function App() {
     }
   }, []);
 
+  const loadAppSpaces = useCallback(async () => {
+    try {
+      const next = await getAppSpaces();
+      setAppSpaces(next);
+    } catch {
+      // Non-fatal: desktop app may not be running.
+    }
+  }, []);
+
+  const scheduleLoadAppSpaces = useCallback(() => {
+    if (appSpacesTimerRef.current != null) window.clearTimeout(appSpacesTimerRef.current);
+    appSpacesTimerRef.current = window.setTimeout(() => {
+      appSpacesTimerRef.current = null;
+      void loadAppSpaces();
+    }, 250);
+  }, [loadAppSpaces]);
+
+  useEffect(
+    () => () => {
+      if (appSpacesTimerRef.current != null) window.clearTimeout(appSpacesTimerRef.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     if (phase === "app") {
       void loadPushState();
+      void loadAppSpaces();
     } else {
       setPushStatus(null);
       setBrowserSubscribed(false);
       setPushOpen(false);
+      setAppSpaces(null);
+      setSheetTarget(null);
+      setConfirmDelete(null);
     }
-  }, [phase, loadPushState]);
+  }, [phase, loadPushState, loadAppSpaces]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !deleting) setConfirmDelete(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmDelete, deleting]);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const result = await rpc<{ terminals: TerminalRecord[] }>("terminal.list", { all: true });
+      const [result] = await Promise.all([
+        rpc<{ terminals: TerminalRecord[] }>("terminal.list", { all: true }),
+        loadAppSpaces(),
+      ]);
       const next: Record<string, TerminalRecord> = {};
       for (const t of result.terminals ?? []) next[t.address] = t;
       setTerminals(next);
@@ -369,7 +435,7 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [loadAppSpaces]);
 
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -494,7 +560,7 @@ export default function App() {
       indicator.style.opacity = "0";
       indicator.classList.remove("ready", "spinning");
     };
-  }, [phase]);
+  }, [phase, scheduleLoadAppSpaces]);
 
   useEffect(() => {
     if (phase !== "app") return;
@@ -567,6 +633,7 @@ export default function App() {
           setConnected(true);
           setListError(null);
           attempt = 0;
+          scheduleLoadAppSpaces();
           return;
         }
         if (msg.type === "error") {
@@ -584,12 +651,22 @@ export default function App() {
         if (msg.method === "event") {
           const params = msg.params as EventParams;
           setTerminals((prev) => applyEvent(prev, params));
+          if (
+            params.type === "created" ||
+            params.type === "restarted" ||
+            params.type === "removed" ||
+            params.type === "finished" ||
+            params.type === "labels"
+          ) {
+            scheduleLoadAppSpaces();
+          }
         } else if (msg.method === "missed") {
           const params = msg.params as { terminals?: TerminalRecord[] };
           const list = params.terminals ?? [];
           const next: Record<string, TerminalRecord> = {};
           for (const t of list) next[t.address] = t;
           setTerminals(next);
+          scheduleLoadAppSpaces();
         }
       };
       ws.onclose = () => {
@@ -627,7 +704,7 @@ export default function App() {
       if (timer != null) window.clearTimeout(timer);
       socket?.close();
     };
-  }, [phase]);
+  }, [phase, scheduleLoadAppSpaces]);
 
   const submitPair = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -645,18 +722,64 @@ export default function App() {
   };
 
   const allList = useMemo(() => Object.values(terminals), [terminals]);
+  const spaces = useMemo(() => appSpaces?.spaces ?? [], [appSpaces]);
+  const paneMap = useMemo(() => buildPaneMap(spaces), [spaces]);
   const groups = useMemo(
     () =>
       groupTerminalsByProject(terminals, {
         liveOnly: filter === "live",
         blockedOnly: filter === "blocked",
+        spaces,
       }),
-    [terminals, filter],
+    [terminals, filter, spaces],
   );
   const current = selected ? terminals[selected] : undefined;
   const liveCount = useMemo(() => allList.filter((t) => t.state === "live").length, [allList]);
   const finishedCount = allList.length - liveCount;
   const blockedCount = useMemo(() => allList.filter((t) => statusBadge(t).tone === "blocked").length, [allList]);
+
+  const executeDelete = async () => {
+    if (!confirmDelete || deleting) return;
+    haptic([12, 40, 18]);
+    setDeleting(true);
+    setListError(null);
+    const target = confirmDelete;
+    try {
+      if (target.kind === "pane") {
+        await closePaneApi({
+          pane: target.paneInfo.paneId,
+          space: target.paneInfo.spaceId,
+          allow_close_space: true,
+        });
+      } else if (target.kind === "space") {
+        await closeSpaceApi(target.spaceId);
+      } else {
+        await rpc("terminal.rm", { terminal: target.address });
+      }
+      setConfirmDelete(null);
+      await refresh();
+    } catch (err) {
+      setConfirmDelete(null);
+      setListError(describeError(err));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleCreatedTerminal = useCallback(
+    (terminalAddr?: string) => {
+      setSheetTarget(null);
+      if (terminalAddr) {
+        pendingTerminal.current = terminalAddr;
+        if (terminals[terminalAddr]) {
+          pendingTerminal.current = null;
+          openTerminal(terminalAddr);
+        }
+      }
+      void refresh();
+    },
+    [terminals, openTerminal, refresh],
+  );
 
   useEffect(() => {
     setAppBadge(phase === "app" ? blockedCount : 0);
@@ -748,61 +871,90 @@ export default function App() {
     <>
     <div
       className="app-shell"
-      aria-hidden={current || pushOpen ? true : undefined}
-      inert={current || pushOpen ? true : undefined}
+      aria-hidden={current || pushOpen || sheetTarget || confirmDelete ? true : undefined}
+      inert={current || pushOpen || sheetTarget || confirmDelete ? true : undefined}
     >
       <header className="app-header">
-        <div className="brand">
+        <div className="brand-glass">
           <span className="brand-glyph" aria-hidden="true">
             ›_
           </span>
-          <div>
-            <div className="brand-title">Herdr</div>
+          <div className="brand-text">
+            <div className="brand-title-row">
+              <span className="brand-title">Herdr</span>
+              <span
+                className={`live-dot ${connected ? "on" : "off"}`}
+                title={connected ? "Live updates connected" : "Reconnecting"}
+                aria-label={connected ? "Live" : "Offline"}
+              />
+            </div>
             <div className="brand-sub">
-              {me?.device.name ?? "Mobile"}
-              {location.host ? ` · ${location.host}` : me?.bridge.base_url ? ` · ${bridgeHost(me.bridge.base_url)}` : ""}
+              {connected
+                ? location.host || (me?.bridge.base_url ? bridgeHost(me.bridge.base_url) : me?.device.name || "Live")
+                : "Reconnecting…"}
             </div>
           </div>
         </div>
         <div className="header-actions">
-          <span className={`conn ${connected ? "on" : "off"}`} title={connected ? "Live updates connected" : "Reconnecting"}>
-            <span className="dot" />
-            {connected ? "Live" : "Offline"}
-          </span>
-          {installPrompt && (
+          <div className="glass-group">
+            {installPrompt && (
+              <button
+                type="button"
+                className="glass-group-btn accent"
+                onClick={() => void promptInstall()}
+                aria-label="Install Herdr app"
+                title="Install Herdr app"
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 3v12" />
+                  <path d="M7 11l5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+              </button>
+            )}
             <button
               type="button"
-              className="icon-button install-ready"
-              onClick={() => void promptInstall()}
-              aria-label="Install Herdr app"
-              title="Install Herdr app"
+              className={`glass-group-btn ${pushStatus?.subscribed && browserSubscribed ? "accent" : ""}`}
+              onClick={openPush}
+              aria-label="Push notifications"
+              title={pushStatus?.subscribed && browserSubscribed ? "Notifications enabled" : "Configure push notifications"}
             >
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 3v12" />
-                <path d="M7 11l5 5 5-5" />
-                <path d="M5 20h14" />
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              </svg>
+              {pushStatus?.subscribed && browserSubscribed && <span className="bell-dot" />}
+            </button>
+            <button
+              type="button"
+              className="glass-group-btn"
+              onClick={() => void refresh()}
+              disabled={refreshing}
+              aria-label="Refresh terminals"
+              title="Refresh terminals"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={refreshing ? "spin" : ""}>
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </div>
+          {appSpaces?.available && (
+            <button
+              type="button"
+              className="icon-button add-space-btn"
+              onClick={() => {
+                haptic(6);
+                setSheetTarget({ kind: "space" });
+              }}
+              aria-label="New space"
+              title="New space"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                <path d="M12 5v14M5 12h14" />
               </svg>
             </button>
           )}
-          <button
-            type="button"
-            className={`icon-button ${pushStatus?.subscribed && browserSubscribed ? "bell-active" : ""}`}
-            onClick={openPush}
-            aria-label="Push notifications"
-            title={pushStatus?.subscribed && browserSubscribed ? "Notifications enabled" : "Configure push notifications"}
-          >
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
-              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-            </svg>
-            {pushStatus?.subscribed && browserSubscribed && <span className="bell-dot" />}
-          </button>
-          <button className="icon-button" onClick={() => void refresh()} disabled={refreshing} aria-label="Refresh terminals">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={refreshing ? "spin" : ""}>
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <path d="M21 3v6h-6" />
-            </svg>
-          </button>
         </div>
       </header>
 
@@ -831,7 +983,7 @@ export default function App() {
         <div className="summary-row">
           <div className="summary-stats">
             <span>
-              {groups.length} {groups.length === 1 ? "project" : "projects"} · {liveCount} live
+              {groups.length} {groups.length === 1 ? (appSpaces?.available ? "space" : "project") : appSpaces?.available ? "spaces" : "projects"} · {liveCount} live
             </span>
             {blockedCount > 0 && (
               <span className="summary-blocked">
@@ -839,7 +991,7 @@ export default function App() {
               </span>
             )}
           </div>
-          {finishedCount > 0 || blockedCount > 0 || filter !== "all" ? (
+          {(finishedCount > 0 || blockedCount > 0 || filter !== "all") && (
             <div className="filter-pills" role="group" aria-label="Filter terminals">
               {(blockedCount > 0 || filter === "blocked") && (
                 <button
@@ -876,20 +1028,36 @@ export default function App() {
                 All ({allList.length})
               </button>
             </div>
-          ) : (
-            <span className="muted small">grouped by project</span>
           )}
         </div>
 
-        {allList.length === 0 && !listError && (
+        {allList.length === 0 && groups.length === 0 && !listError && (
           <div className="empty-state">
             <div className="empty-icon">›_</div>
             <h2>No terminals yet</h2>
             <p className="muted">
-              Start a program or agent on your computer:
-              <br />
-              <code>hc run --bg --name dev</code>
+              {appSpaces?.available ? (
+                "Create a new space to start a shell or coding agent."
+              ) : (
+                <>
+                  Start a program or agent on your computer:
+                  <br />
+                  <code>hc run --bg --name dev</code>
+                </>
+              )}
             </p>
+            {appSpaces?.available && (
+              <button
+                type="button"
+                className="primary empty-action"
+                onClick={() => {
+                  haptic(6);
+                  setSheetTarget({ kind: "space" });
+                }}
+              >
+                New space
+              </button>
+            )}
           </div>
         )}
 
@@ -918,7 +1086,7 @@ export default function App() {
         )}
 
         {groups.map((group) => {
-          const isFinishedOnly = group.liveCount === 0;
+          const isFinishedOnly = group.liveCount === 0 && !group.spaceId;
           const defaultCollapsed = isFinishedOnly && liveCount > 0;
           const collapsed = collapsedOverrides[group.key] ?? defaultCollapsed;
           const toneIndex = projectToneIndex(group.name);
@@ -927,62 +1095,113 @@ export default function App() {
               ? group.finishedCount > 0 && filter === "all"
                 ? `${group.liveCount} live · ${group.finishedCount} done`
                 : `${group.liveCount} live`
-              : `${group.finishedCount} finished`;
+              : group.finishedCount > 0
+                ? `${group.finishedCount} finished`
+                : "empty";
 
           return (
             <section
               key={group.key}
               className={`project-group ${isFinishedOnly ? "finished-only" : ""} ${collapsed ? "collapsed" : ""}`}
             >
-              <button
-                type="button"
-                className="project-header"
-                aria-expanded={!collapsed}
-                onClick={() => {
-                  haptic(5);
-                  toggleGroup(group.key, collapsed);
-                }}
-              >
-                <span className={`project-avatar tone-${toneIndex}`} aria-hidden="true">
-                  {projectAvatar(group.name)}
-                </span>
-                <div className="project-info">
-                  <div className="project-title-line">
-                    <span className="project-name">{group.name}</span>
-                    {group.machine && <span className="machine-pill">{group.machine}</span>}
+              <div className="project-header-bar">
+                <button
+                  type="button"
+                  className="project-header"
+                  aria-expanded={!collapsed}
+                  onClick={() => {
+                    haptic(5);
+                    toggleGroup(group.key, collapsed);
+                  }}
+                >
+                  <span className={`project-avatar tone-${toneIndex}`} aria-hidden="true">
+                    {projectAvatar(group.name)}
+                  </span>
+                  <div className="project-info">
+                    <div className="project-title-line">
+                      <span className="project-name">{group.name}</span>
+                      {group.machine && <span className="machine-pill">{group.machine}</span>}
+                    </div>
+                    {group.path && <div className="project-path">{group.path}</div>}
                   </div>
-                  {group.path && <div className="project-path">{group.path}</div>}
-                </div>
-                <div className="project-right">
-                  {group.blockedCount > 0 && (
-                    <span className="project-blocked-pill">
-                      {group.blockedCount} need{group.blockedCount === 1 ? "s" : ""} you
-                    </span>
-                  )}
-                  {group.blockedCount === 0 && group.workingCount > 0 && (
-                    <span className="project-working-dot" title={`${group.workingCount} working`} />
-                  )}
-                  <span className="project-count">{countLabel}</span>
-                  <svg
-                    className={`project-chevron ${collapsed ? "collapsed" : ""}`}
-                    viewBox="0 0 20 20"
-                    width="16"
-                    height="16"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
+                  <div className="project-right">
+                    {group.blockedCount > 0 && (
+                      <span className="project-blocked-pill">
+                        {group.blockedCount} need{group.blockedCount === 1 ? "s" : ""} you
+                      </span>
+                    )}
+                    {group.blockedCount === 0 && group.workingCount > 0 && (
+                      <span className="project-working-dot" title={`${group.workingCount} working`} />
+                    )}
+                    <span className="project-count">{countLabel}</span>
+                    <svg
+                      className={`project-chevron ${collapsed ? "collapsed" : ""}`}
+                      viewBox="0 0 20 20"
+                      width="16"
+                      height="16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M5 7.5L10 12.5L15 7.5" />
+                    </svg>
+                  </div>
+                </button>
+                {group.spaceId && appSpaces?.available && (
+                  <button
+                    type="button"
+                    className="group-add-btn"
+                    aria-label={`Add pane to ${group.name}`}
+                    title={`Add pane to ${group.name}`}
+                    onClick={() => {
+                      haptic(6);
+                      setSheetTarget({
+                        kind: "pane",
+                        spaceId: group.spaceId!,
+                        spaceName: group.name,
+                        spaceFolder: group.spaceFolder,
+                        primaryPaneId: group.primaryPaneId,
+                        paneCount: group.paneCount,
+                      });
+                    }}
                   >
-                    <path d="M5 7.5L10 12.5L15 7.5" />
-                  </svg>
-                </div>
-              </button>
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
+                  </button>
+                )}
+              </div>
 
               {!collapsed && (
                 <div className="project-terminals">
-                  {group.terminals.map(({ terminal: t, tab, cwdHint }) => {
+                  {group.terminals.length === 0 && group.spaceId && (
+                    <div className="empty-space-row">
+                      <span className="muted small">No panes in this space</span>
+                      {appSpaces?.available && (
+                        <button
+                          type="button"
+                          className="filter-pill"
+                          onClick={() => {
+                            haptic(6);
+                            setSheetTarget({
+                              kind: "pane",
+                              spaceId: group.spaceId!,
+                              spaceName: group.name,
+                              spaceFolder: group.spaceFolder,
+                              primaryPaneId: group.primaryPaneId,
+                              paneCount: group.paneCount,
+                            });
+                          }}
+                        >
+                          + Add pane
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {group.terminals.map(({ terminal: t, tab, cwdHint, paneInfo }) => {
                     const badge = statusBadge(t);
                     const subtitle = terminalSubtitle(t);
                     const labels = visibleLabels(t, group.name).slice(0, 3);
@@ -991,44 +1210,75 @@ export default function App() {
                     const hasMeta = Boolean(
                       t.status?.app || t.template || showTabChip || t.keep || labels.length > 0 || cwdHint,
                     );
+                    const canRemoveRow = Boolean(paneInfo && appSpaces?.available) || t.state === "finished";
 
                     return (
-                      <button
-                        type="button"
-                        key={t.address}
-                        className={`terminal-row ${t.state === "finished" ? "finished" : ""}`}
-                        onClick={() => openTerminal(t.address)}
-                      >
-                        <AgentIcon terminal={t} size="md" />
-                        <div className="terminal-row-body">
-                          <div className="card-top">
-                            <div className="card-title-row">
-                              <span className="card-title">{terminalTitle(t)}</span>
-                              <span className="card-address">{t.address}</span>
+                      <div key={t.address} className="terminal-row-wrap">
+                        <button
+                          type="button"
+                          className={`terminal-row ${t.state === "finished" ? "finished" : ""}`}
+                          onClick={() => openTerminal(t.address)}
+                        >
+                          <AgentIcon terminal={t} size="md" />
+                          <div className="terminal-row-body">
+                            <div className="card-top">
+                              <div className="card-title-row">
+                                <span className="card-title">{terminalTitle(t)}</span>
+                                <span className="card-address">{t.address}</span>
+                              </div>
+                              <span className={`badge ${badge.tone}`}>
+                                {badge.tone === "working" && <span className="pulse" />}
+                                {badge.word}
+                              </span>
                             </div>
-                            <span className={`badge ${badge.tone}`}>
-                              {badge.tone === "working" && <span className="pulse" />}
-                              {badge.word}
-                            </span>
+                            {subtitle && <div className="card-subtitle">{subtitle}</div>}
+                            {hasMeta && (
+                              <div className="card-meta">
+                                {t.status?.app && <span className="chip">{t.status.app}</span>}
+                                {t.template && <span className="chip">{t.template}</span>}
+                                {showTabChip && tabLabel && <span className="chip chip-muted">{tabLabel}</span>}
+                                {t.keep && <span className="chip chip-muted">keep</span>}
+                                {labels.map(([k, v]) => (
+                                  <span className="chip" key={k}>
+                                    {k}
+                                    {v ? `=${v}` : ""}
+                                  </span>
+                                ))}
+                                {cwdHint && <span className="card-cwd">{cwdHint}</span>}
+                              </div>
+                            )}
                           </div>
-                          {subtitle && <div className="card-subtitle">{subtitle}</div>}
-                          {hasMeta && (
-                            <div className="card-meta">
-                              {t.status?.app && <span className="chip">{t.status.app}</span>}
-                              {t.template && <span className="chip">{t.template}</span>}
-                              {showTabChip && tabLabel && <span className="chip chip-muted">{tabLabel}</span>}
-                              {t.keep && <span className="chip chip-muted">keep</span>}
-                              {labels.map(([k, v]) => (
-                                <span className="chip" key={k}>
-                                  {k}
-                                  {v ? `=${v}` : ""}
-                                </span>
-                              ))}
-                              {cwdHint && <span className="card-cwd">{cwdHint}</span>}
-                            </div>
-                          )}
-                        </div>
-                      </button>
+                        </button>
+                        {canRemoveRow && (
+                          <button
+                            type="button"
+                            className="row-close-btn"
+                            aria-label={paneInfo ? `Close pane ${terminalTitle(t)}` : `Remove ${terminalTitle(t)}`}
+                            title={paneInfo ? "Close pane" : "Remove finished terminal"}
+                            onClick={() => {
+                              haptic(6);
+                              if (paneInfo && appSpaces?.available) {
+                                setConfirmDelete({
+                                  kind: "pane",
+                                  title: terminalTitle(t),
+                                  address: t.address,
+                                  paneInfo,
+                                });
+                              } else {
+                                setConfirmDelete({
+                                  kind: "rm-terminal",
+                                  title: terminalTitle(t),
+                                  address: t.address,
+                                });
+                              }
+                            }}
+                          >
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
+                              <path d="M6 6l12 12M18 6L6 18" />
+                            </svg>
+                          </button>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
@@ -1041,7 +1291,85 @@ export default function App() {
     </div>
     {current && (
       <div className="terminal-layer" inert={pushOpen ? true : undefined} aria-hidden={pushOpen ? true : undefined}>
-        <TerminalView key={current.address} terminal={current} onBack={closeTerminal} />
+        <TerminalView
+          key={current.address}
+          terminal={current}
+          paneInfo={appSpaces?.available ? paneMap[current.address] : undefined}
+          onBack={closeTerminal}
+          onPaneClosed={() => void refresh()}
+        />
+      </div>
+    )}
+    <SpacePaneSheet
+      target={sheetTarget}
+      spaces={spaces}
+      recent={appSpaces?.recent ?? []}
+      agents={appSpaces?.agents ?? []}
+      onClose={() => setSheetTarget(null)}
+      onCreated={handleCreatedTerminal}
+      onRequestCloseSpace={(spaceId, spaceName, paneCount) => {
+        setSheetTarget(null);
+        setConfirmDelete({ kind: "space", spaceId, spaceName, paneCount });
+      }}
+    />
+    {confirmDelete && (
+      <div className="alert-backdrop" role="presentation" onClick={() => !deleting && setConfirmDelete(null)}>
+        <div
+          className="alert-dialog"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="delete-alert-title"
+          aria-describedby="delete-alert-detail"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="alert-body">
+            <div className="alert-title" id="delete-alert-title">
+              {confirmDelete.kind === "space"
+                ? `Close space "${confirmDelete.spaceName}"?`
+                : confirmDelete.kind === "rm-terminal"
+                  ? "Remove finished terminal?"
+                  : confirmDelete.paneInfo.isOnlyPaneInSpace
+                    ? "Close pane & space?"
+                    : "Close pane?"}
+            </div>
+            <div className="alert-detail" id="delete-alert-detail">
+              {confirmDelete.kind === "space"
+                ? `Closes ${confirmDelete.spaceName} and ends all ${confirmDelete.paneCount} ${confirmDelete.paneCount === 1 ? "pane" : "panes"} inside it.`
+                : confirmDelete.kind === "rm-terminal"
+                  ? `Removes saved output for ${confirmDelete.title} (${confirmDelete.address}).`
+                  : confirmDelete.paneInfo.isOnlyPaneInSpace
+                    ? `${confirmDelete.title} (${confirmDelete.address}) is the last pane in ${confirmDelete.paneInfo.spaceName}. Closing it also closes the space.`
+                    : `Closes ${confirmDelete.title} (${confirmDelete.address}) and ends its running process.`}
+            </div>
+          </div>
+          <div className="alert-actions">
+            <button
+              type="button"
+              className="alert-action cancel"
+              autoFocus
+              disabled={deleting}
+              onClick={() => setConfirmDelete(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="alert-action destructive"
+              disabled={deleting}
+              onClick={() => void executeDelete()}
+            >
+              {deleting
+                ? "Closing…"
+                : confirmDelete.kind === "rm-terminal"
+                  ? "Remove"
+                  : confirmDelete.kind === "space"
+                    ? "Close space"
+                    : confirmDelete.paneInfo.isOnlyPaneInSpace
+                      ? "Close both"
+                      : "Close pane"}
+            </button>
+          </div>
+        </div>
       </div>
     )}
     <PushPanel

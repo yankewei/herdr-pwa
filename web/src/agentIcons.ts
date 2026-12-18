@@ -75,6 +75,10 @@ const ALIASES: Record<string, string> = {
   qodercli: "qoder",
 };
 
+export function resolveAgentIconByKey(key: string): AgentIconSpec {
+  return specFor(key);
+}
+
 function specFor(key: string): AgentIconSpec {
   const entry = REGISTRY[key] ?? REGISTRY.shell;
   return {

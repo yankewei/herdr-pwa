@@ -1,4 +1,13 @@
-import type { ApiErrorBody, MeResponse, PushPrefs, PushStatusResponse, PushTestResponse } from "./types";
+import type {
+  ApiErrorBody,
+  AppSpacesResponse,
+  MeResponse,
+  PaneCreateResult,
+  PushPrefs,
+  PushStatusResponse,
+  PushTestResponse,
+  SpaceCreateResult,
+} from "./types";
 
 export class ApiError extends Error {
   kind: string;
@@ -132,6 +141,86 @@ export async function sendTestPushApi(): Promise<PushTestResponse> {
   const payload = await readJson(res);
   if (!res.ok) throw errorFrom(payload, res);
   return payload as PushTestResponse;
+}
+
+export async function getAppSpaces(): Promise<AppSpacesResponse> {
+  const res = await fetch("/api/app/spaces", { credentials: "same-origin" });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as AppSpacesResponse;
+}
+
+export async function createSpaceApi(params: {
+  name?: string;
+  folder?: string;
+  tab?: string;
+  argv?: string[];
+  task?: string;
+  machine?: string;
+  focus?: boolean;
+}): Promise<SpaceCreateResult> {
+  const res = await fetch("/api/app/space/new", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as SpaceCreateResult;
+}
+
+export async function closeSpaceApi(id: string): Promise<void> {
+  const res = await fetch("/api/app/space/close", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id }),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+}
+
+export async function createPaneApi(params: {
+  space?: string;
+  pane?: string;
+  mode: "split-right" | "split-down" | "tab";
+  name?: string;
+  folder?: string;
+  argv?: string[];
+  task?: string;
+  focus?: boolean;
+}): Promise<PaneCreateResult> {
+  const res = await fetch("/api/app/pane/new", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as PaneCreateResult;
+}
+
+export async function closePaneApi(params: {
+  pane: string;
+  space?: string;
+  allow_close_space?: boolean;
+}): Promise<{ closed_space?: string }> {
+  const res = await fetch("/api/app/pane/close", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (res.status === 401) window.dispatchEvent(new Event("herdr-unauthorized"));
+  const payload = await readJson(res);
+  if (!res.ok) throw errorFrom(payload, res);
+  return payload as { closed_space?: string };
 }
 
 export function describeError(err: unknown): string {

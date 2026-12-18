@@ -1,5 +1,6 @@
 //! herdr-bridge: a local HTTP/WebSocket + PWA gateway for herdr-core.
 
+mod app;
 mod config;
 mod core;
 mod push;

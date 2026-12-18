@@ -1,9 +1,10 @@
-import { statusBadge, type TerminalRecord } from "./types";
+import { statusBadge, type AppSpace, type PaneInfo, type TerminalRecord } from "./types";
 
 export interface GroupedTerminal {
   terminal: TerminalRecord;
   tab?: string;
   cwdHint: string | null;
+  paneInfo?: PaneInfo;
 }
 
 export interface ProjectGroup {
@@ -11,12 +12,43 @@ export interface ProjectGroup {
   name: string;
   machine: string | null;
   path: string | null;
+  spaceId?: string;
+  spaceFolder?: string | null;
+  primaryPaneId?: string | null;
+  paneCount: number;
   terminals: GroupedTerminal[];
   liveCount: number;
   finishedCount: number;
   blockedCount: number;
   workingCount: number;
   hasMultipleTabs: boolean;
+}
+
+export function buildPaneMap(spaces: AppSpace[]): Record<string, PaneInfo> {
+  const out: Record<string, PaneInfo> = {};
+  for (const space of spaces) {
+    const spaceName = space.name?.trim() || pathToProjectName(space.folder) || "Space";
+    let totalPanes = 0;
+    for (const tab of space.tabs ?? []) {
+      totalPanes += tab.terminals?.length ?? 0;
+    }
+    for (const tab of space.tabs ?? []) {
+      for (const term of tab.terminals ?? []) {
+        if (!term.terminal || !term.pane) continue;
+        out[term.terminal] = {
+          paneId: term.pane,
+          tabId: tab.id,
+          tabName: tab.name || undefined,
+          spaceId: space.id,
+          spaceName,
+          spaceFolder: space.folder ?? null,
+          spaceMachine: space.machine ?? null,
+          isOnlyPaneInSpace: totalPanes <= 1,
+        };
+      }
+    }
+  }
+  return out;
 }
 
 export function terminalMachine(address: string): string | null {
@@ -165,28 +197,102 @@ function pickGroupPath(terminals: TerminalRecord[], projectName: string): string
 
 export function groupTerminalsByProject(
   map: Record<string, TerminalRecord>,
-  options?: { liveOnly?: boolean; blockedOnly?: boolean },
+  options?: { liveOnly?: boolean; blockedOnly?: boolean; spaces?: AppSpace[] },
 ): ProjectGroup[] {
   const liveOnly = options?.liveOnly ?? false;
   const blockedOnly = options?.blockedOnly ?? false;
+  const spaces = options?.spaces ?? [];
+  const paneMap = buildPaneMap(spaces);
+  const spaceOrder = new Map<string, number>();
+  const spaceMeta = new Map<string, { space: AppSpace; name: string; primaryPaneId: string | null; paneCount: number }>();
+
+  spaces.forEach((space, idx) => {
+    spaceOrder.set(space.id, idx);
+    const name = space.name?.trim() || pathToProjectName(space.folder) || "Space";
+    let primaryPaneId: string | null = null;
+    let paneCount = 0;
+    const activeTab = space.tabs?.find((t) => t.active) ?? space.tabs?.[0];
+    if (activeTab?.terminals?.length) {
+      primaryPaneId = activeTab.terminals[activeTab.terminals.length - 1]?.pane ?? null;
+    }
+    for (const tab of space.tabs ?? []) {
+      for (const term of tab.terminals ?? []) {
+        paneCount += 1;
+        if (!primaryPaneId && term.pane) primaryPaneId = term.pane;
+      }
+    }
+    spaceMeta.set(space.id, { space, name, primaryPaneId, paneCount });
+  });
+
   const buckets = new Map<
     string,
     {
       key: string;
       name: string;
       machine: string | null;
-      items: { terminal: TerminalRecord; tab?: string }[];
+      spaceId?: string;
+      spaceFolder?: string | null;
+      primaryPaneId?: string | null;
+      paneCount: number;
+      items: { terminal: TerminalRecord; tab?: string; paneInfo?: PaneInfo }[];
     }
   >();
+
+  // Seed live Herdr spaces when showing unfiltered list so empty/starting spaces still appear.
+  if (!liveOnly && !blockedOnly) {
+    for (const space of spaces) {
+      const meta = spaceMeta.get(space.id)!;
+      const key = `space:${space.id}`;
+      buckets.set(key, {
+        key,
+        name: meta.name,
+        machine: space.machine ?? null,
+        spaceId: space.id,
+        spaceFolder: space.folder ?? null,
+        primaryPaneId: meta.primaryPaneId,
+        paneCount: meta.paneCount,
+        items: [],
+      });
+    }
+  }
 
   for (const t of Object.values(map)) {
     if (liveOnly && t.state !== "live") continue;
     if (blockedOnly && statusBadge(t).tone !== "blocked") continue;
+
+    const paneInfo = paneMap[t.address];
+    if (paneInfo) {
+      const key = `space:${paneInfo.spaceId}`;
+      const meta = spaceMeta.get(paneInfo.spaceId);
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = {
+          key,
+          name: paneInfo.spaceName,
+          machine: paneInfo.spaceMachine ?? terminalMachine(t.address),
+          spaceId: paneInfo.spaceId,
+          spaceFolder: paneInfo.spaceFolder ?? null,
+          primaryPaneId: meta?.primaryPaneId ?? paneInfo.paneId,
+          paneCount: meta?.paneCount ?? 1,
+          items: [],
+        };
+        buckets.set(key, bucket);
+      }
+      bucket.items.push({ terminal: t, tab: paneInfo.tabName, paneInfo });
+      continue;
+    }
+
     const resolved = resolveProject(t, map);
     const key = `${resolved.machine ?? ""}\0${resolved.name}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { key, name: resolved.name, machine: resolved.machine, items: [] };
+      bucket = {
+        key,
+        name: resolved.name,
+        machine: resolved.machine,
+        paneCount: 0,
+        items: [],
+      };
       buckets.set(key, bucket);
     }
     bucket.items.push({ terminal: t, tab: resolved.tab });
@@ -203,17 +309,19 @@ export function groupTerminalsByProject(
       return a.terminal.address.localeCompare(b.terminal.address, undefined, { numeric: true });
     });
 
-    const path = pickGroupPath(
-      bucket.items.map((item) => item.terminal),
-      bucket.name,
-    );
+    const path =
+      shortenPath(bucket.spaceFolder) ??
+      pickGroupPath(
+        bucket.items.map((item) => item.terminal),
+        bucket.name,
+      );
     const distinctTabs = new Set(bucket.items.map((item) => item.tab).filter(Boolean));
     let liveCount = 0;
     let finishedCount = 0;
     let blockedCount = 0;
     let workingCount = 0;
 
-    const terminals: GroupedTerminal[] = bucket.items.map(({ terminal, tab }) => {
+    const terminals: GroupedTerminal[] = bucket.items.map(({ terminal, tab, paneInfo }) => {
       const badge = statusBadge(terminal);
       if (terminal.state === "live") liveCount += 1;
       else finishedCount += 1;
@@ -221,7 +329,7 @@ export function groupTerminalsByProject(
       if (badge.tone === "working") workingCount += 1;
       const shortCwd = shortenPath(terminal.foreground?.cwd ?? terminal.cwd);
       const cwdHint = shortCwd && shortCwd !== path ? shortCwd : null;
-      return { terminal, tab, cwdHint };
+      return { terminal, tab, cwdHint, paneInfo };
     });
 
     groups.push({
@@ -229,6 +337,10 @@ export function groupTerminalsByProject(
       name: bucket.name,
       machine: bucket.machine,
       path,
+      spaceId: bucket.spaceId,
+      spaceFolder: bucket.spaceFolder,
+      primaryPaneId: bucket.primaryPaneId,
+      paneCount: bucket.paneCount,
       terminals,
       liveCount,
       finishedCount,
@@ -239,8 +351,8 @@ export function groupTerminalsByProject(
   }
 
   groups.sort((a, b) => {
-    const aLive = a.liveCount > 0 ? 1 : 0;
-    const bLive = b.liveCount > 0 ? 1 : 0;
+    const aLive = a.liveCount > 0 || Boolean(a.spaceId) ? 1 : 0;
+    const bLive = b.liveCount > 0 || Boolean(b.spaceId) ? 1 : 0;
     if (aLive !== bLive) return bLive - aLive;
 
     if (aLive > 0) {
@@ -248,6 +360,10 @@ export function groupTerminalsByProject(
       const bBlocked = b.blockedCount > 0 ? 1 : 0;
       if (aBlocked !== bBlocked) return bBlocked - aBlocked;
     }
+
+    const aSpaceIdx = a.spaceId ? (spaceOrder.get(a.spaceId) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+    const bSpaceIdx = b.spaceId ? (spaceOrder.get(b.spaceId) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+    if (aSpaceIdx !== bSpaceIdx) return aSpaceIdx - bSpaceIdx;
 
     const aRemote = a.machine ? 1 : 0;
     const bRemote = b.machine ? 1 : 0;

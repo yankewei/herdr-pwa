@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
 import AgentIcon from "./AgentIcon";
-import { describeError, getMe, rpc, wsUrl } from "./api";
+import { closePaneApi, describeError, getMe, rpc, wsUrl } from "./api";
 import {
+  clampTerminalFontSize,
+  defaultTerminalFontSize,
+  getSavedTerminalFontSize,
   getSavedWakeLockPref,
   haptic,
   isWakeLockSupported,
+  MAX_TERM_FONT_SIZE,
+  MIN_TERM_FONT_SIZE,
   prefersReducedMotion,
   requestScreenWakeLock,
+  saveTerminalFontSize,
   saveWakeLockPref,
   type WakeLockSentinelLike,
 } from "./native";
-import { statusBadge, terminalTitle, type TerminalRecord } from "./types";
+import { statusBadge, terminalTitle, type PaneInfo, type TerminalRecord } from "./types";
 
 const DATA = 0;
 const CREDIT = 1;
@@ -91,6 +99,10 @@ function u32le(value: number): Uint8Array {
   return bytes;
 }
 
+function isProcessExit(reason?: string | null, exitCode?: number | null, signal?: number | null): boolean {
+  return reason === "exited" || (reason == null && exitCode != null && signal == null);
+}
+
 function closeMessage(info: { reason?: string; exit_code?: number | null; signal?: number | null }): string {
   const reason = info.reason || "closed";
   if (reason === "exited") {
@@ -116,18 +128,43 @@ function closeMessage(info: { reason?: string; exit_code?: number | null; signal
   }
 }
 
-export default function TerminalView({ terminal, onBack }: { terminal: TerminalRecord; onBack: () => void }) {
+export default function TerminalView({
+  terminal,
+  paneInfo,
+  onBack,
+  onPaneClosed,
+}: {
+  terminal: TerminalRecord;
+  paneInfo?: PaneInfo;
+  onBack: () => void;
+  onPaneClosed?: () => void;
+}) {
   const isLive = terminal.state === "live";
   const badge = statusBadge(terminal);
   const title = terminalTitle(terminal);
 
   const screenRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const readyRef = useRef(false);
   const sizeControlRef = useRef(true);
+  const keyboardOpenRef = useRef(false);
+  const lastBlurAtRef = useRef(0);
+  const bottomSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const mountedRef = useRef(true);
+  const wasLiveRef = useRef(isLive);
+  if (isLive) wasLiveRef.current = true;
+  const paneInfoRef = useRef<PaneInfo | undefined>(paneInfo);
+  if (paneInfo) paneInfoRef.current = paneInfo;
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const onPaneClosedRef = useRef(onPaneClosed);
+  onPaneClosedRef.current = onPaneClosed;
+  const autoClosingRef = useRef(false);
 
   const [connState, setConnState] = useState<"connecting" | "connected" | "reconnecting" | "closed">("connecting");
   const [overlay, setOverlay] = useState<OverlayState | null>(null);
@@ -137,10 +174,73 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
   const [read, setRead] = useState<{ text: string; loading: boolean; error?: string } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [viewportHeight, setViewportHeight] = useState<number | null>(null);
+  const [viewportOffsetTop, setViewportOffsetTop] = useState(0);
+  const [viewportKeyboardOpen, setViewportKeyboardOpen] = useState(false);
+  const [focusedInput, setFocusedInput] = useState<"composer" | "terminal" | null>(null);
   const [confirmKill, setConfirmKill] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [closingPane, setClosingPane] = useState(false);
+  const [autoClosing, setAutoClosing] = useState(false);
+  const [fontSize, setFontSize] = useState<number>(getSavedTerminalFontSize);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
   const wakeLockSupported = isWakeLockSupported();
   const [keepAwake, setKeepAwake] = useState<boolean>(getSavedWakeLockPref);
   const [wakeLockActive, setWakeLockActive] = useState(false);
+
+  const updateFontSize = useCallback((next: number) => {
+    const clamped = clampTerminalFontSize(next);
+    setFontSize((prev) => {
+      if (prev === clamped) return prev;
+      saveTerminalFontSize(clamped);
+      return clamped;
+    });
+  }, []);
+
+  const keyboardOpen = focusedInput !== null || viewportKeyboardOpen;
+  keyboardOpenRef.current = keyboardOpen;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const dismissKeyboard = useCallback(() => {
+    lastBlurAtRef.current = performance.now();
+    termRef.current?.blur();
+    composerInputRef.current?.blur();
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      active.blur();
+    }
+    setFocusedInput(null);
+  }, []);
+
+  const autoCloseExitedPane = useCallback(async () => {
+    const info = paneInfoRef.current;
+    if (!info || autoClosingRef.current) return;
+    autoClosingRef.current = true;
+    setAutoClosing(true);
+    setConfirmKill(false);
+    setMenuOpen(false);
+    dismissKeyboard();
+    try {
+      await closePaneApi({
+        pane: info.paneId,
+        space: info.spaceId,
+        allow_close_space: true,
+      }).catch(() => {});
+      await rpc("terminal.rm", { terminal: terminal.address }).catch(() => {});
+    } finally {
+      onPaneClosedRef.current?.();
+      if (mountedRef.current) {
+        onBackRef.current();
+      }
+    }
+  }, [terminal.address, dismissKeyboard]);
 
   const sendFrame = useCallback((kind: number, payload: Uint8Array) => {
     const ws = wsRef.current;
@@ -175,39 +275,112 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     const host = hostRef.current;
     if (!host) return;
     const term = new Terminal({
-      allowProposedApi: false,
+      allowProposedApi: true,
       allowTransparency: false,
+      customGlyphs: true,
+      rescaleOverlappingGlyphs: true,
       cursorBlink: false,
       convertEol: false,
       scrollback: 2000,
       minimumContrastRatio: 4.5,
-      fontSize: window.innerWidth < 390 ? 12 : 13,
+      fontSize: fontSizeRef.current,
       lineHeight: 1.12,
       fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
       theme: colorSchemeQuery()?.matches ? DARK_THEME : LIGHT_THEME,
     });
     const fit = new FitAddon();
+    const unicode11 = new Unicode11Addon();
     term.loadAddon(fit);
+    term.loadAddon(unicode11);
+    term.unicode.activeVersion = "11";
     term.loadAddon(new WebLinksAddon());
     term.open(host);
+
+    // Enable hardware-accelerated WebGL rendering when available, with automatic
+    // fallback to DOM on context loss (e.g. iOS background eviction) and clean
+    // re-attachment once the page is visible again.
+    let disposed = false;
+    let webglRecoveries = 0;
+    let webglNeedsRestore = false;
+
+    const detachWebgl = () => {
+      const current = webglRef.current;
+      webglRef.current = null;
+      if (current) {
+        try {
+          current.dispose();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const attachWebgl = () => {
+      if (disposed || webglRef.current) return;
+      try {
+        const addon = new WebglAddon();
+        addon.onContextLoss(() => {
+          detachWebgl();
+          if (disposed) return;
+          webglNeedsRestore = true;
+          if (document.visibilityState === "visible" && webglRecoveries < 3) {
+            webglRecoveries += 1;
+            window.requestAnimationFrame(() => {
+              if (!disposed && webglNeedsRestore && document.visibilityState === "visible") {
+                webglNeedsRestore = false;
+                attachWebgl();
+              }
+            });
+          }
+        });
+        term.loadAddon(addon);
+        webglRef.current = addon;
+      } catch {
+        // WebGL2 unavailable or blocked; xterm remains on its DOM renderer.
+        webglRef.current = null;
+      }
+    };
+
+    attachWebgl();
+
+    const onWebglVisibility = () => {
+      if (document.visibilityState === "visible" && webglNeedsRestore && webglRecoveries < 3) {
+        webglNeedsRestore = false;
+        webglRecoveries += 1;
+        attachWebgl();
+      }
+    };
+    document.addEventListener("visibilitychange", onWebglVisibility);
+
     try {
       fit.fit();
     } catch {
       // The layout may not have settled yet; ResizeObserver fits again.
     }
+
+    const syncScrollState = () => {
+      const buf = term.buffer.active;
+      const up = buf.type === "normal" && buf.baseY - buf.viewportY >= 2;
+      setScrolledUp((prev) => (prev === up ? prev : up));
+    };
+
     const onData = term.onData((data) => {
       if (readyRef.current) sendBytes(data);
     });
     const onResize = term.onResize(() => {
       // Resize is sent explicitly by our ResizeObserver, not by SIZE_CONTROL updates.
+      syncScrollState();
     });
+    const onScroll = term.onScroll(syncScrollState);
+    const onWriteParsed = term.onWriteParsed(syncScrollState);
+    const onBufferChange = term.buffer.onBufferChange(syncScrollState);
     termRef.current = term;
     fitRef.current = fit;
 
-    // Touch scrolling for mobile: xterm v6's custom viewport does not reliably
-    // handle vertical touch drag on iOS/Android, and full-screen TUIs
-    // (opencode, claude, vim, less) need mouse wheel or arrow events instead of
-    // scrollback scrolling.
+    // Touch scrolling & pinch-to-zoom for mobile: xterm v6's custom viewport
+    // does not reliably handle vertical touch drag on iOS/Android, and
+    // full-screen TUIs (opencode, claude, vim, less) need mouse wheel or arrow
+    // events instead of scrollback scrolling.
     let touchId: number | null = null;
     let startX = 0;
     let startY = 0;
@@ -219,6 +392,12 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     let momentumRaf: number | null = null;
     let touchCol = 1;
     let touchRow = 1;
+    let lastTouchTime = -Infinity;
+    let touchMoved = false;
+    let touchStartedWithKeyboard = false;
+    let pinchStartDist: number | null = null;
+    let pinchStartSize = fontSizeRef.current;
+    let pinchLastSize = fontSizeRef.current;
 
     const stopMomentum = () => {
       if (momentumRaf != null) {
@@ -228,9 +407,14 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
 
     const lineHeightPx = () => {
+      const screen = host.querySelector(".xterm-screen");
+      if (screen && term.rows > 0) {
+        const h = screen.getBoundingClientRect().height;
+        if (h > 0) return Math.max(10, h / term.rows);
+      }
       const fs = term.options.fontSize ?? 13;
       const lh = term.options.lineHeight ?? 1.12;
-      return Math.max(14, Math.round(fs * lh));
+      return Math.max(12, fs * lh);
     };
 
     const applyScrollLines = (lines: number) => {
@@ -262,8 +446,23 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       touchRow = Math.max(1, Math.min(term.rows || 24, Math.floor((relY / Math.max(1, rect.height)) * (term.rows || 24)) + 1));
     };
 
+    const touchDistance = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+
     const onTouchStart = (e: TouchEvent) => {
       stopMomentum();
+      lastTouchTime = performance.now();
+      touchMoved = false;
+      touchStartedWithKeyboard = keyboardOpenRef.current;
+      if (e.touches.length === 2) {
+        touchId = null;
+        axis = "none";
+        touchMoved = true;
+        pinchStartDist = Math.max(10, touchDistance(e.touches[0], e.touches[1]));
+        pinchStartSize = fontSizeRef.current;
+        pinchLastSize = fontSizeRef.current;
+        return;
+      }
+      pinchStartDist = null;
       if (e.touches.length !== 1) {
         touchId = null;
         axis = "none";
@@ -282,6 +481,17 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      if (pinchStartDist != null && e.touches.length === 2) {
+        e.preventDefault();
+        const dist = touchDistance(e.touches[0], e.touches[1]);
+        const nextSize = clampTerminalFontSize(pinchStartSize * (dist / pinchStartDist));
+        if (nextSize !== pinchLastSize) {
+          pinchLastSize = nextSize;
+          haptic(4);
+          updateFontSize(nextSize);
+        }
+        return;
+      }
       if (touchId == null || e.touches.length !== 1) return;
       const t = Array.from(e.touches).find((item) => item.identifier === touchId);
       if (!t) return;
@@ -289,6 +499,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       const dy = t.clientY - startY;
       if (axis === "none") {
         if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+        touchMoved = true;
         const canPanX = host.scrollWidth > host.clientWidth + 1;
         axis = canPanX && Math.abs(dx) > Math.abs(dy) * 1.2 ? "x" : "y";
       }
@@ -310,10 +521,17 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       }
     };
 
-    const onTouchEnd = () => {
+    const finishTouch = (cancelled: boolean) => {
+      lastTouchTime = performance.now();
+      pinchStartDist = null;
+      const wasTap = !cancelled && !touchMoved && touchId != null;
       const wasVertical = axis === "y";
       touchId = null;
       axis = "none";
+      if (wasTap && (touchStartedWithKeyboard || keyboardOpenRef.current)) {
+        dismissKeyboard();
+        return;
+      }
       if (!wasVertical || Math.abs(velocityY) < 0.25) return;
       let v = Math.max(-2.5, Math.min(2.5, velocityY));
       let carry = 0;
@@ -338,32 +556,75 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       momentumRaf = window.requestAnimationFrame(tick);
     };
 
+    const onTouchEnd = () => finishTouch(false);
+    const onTouchCancel = () => finishTouch(true);
+
+    // On mobile, a touch tap synthesizes a mousedown that xterm uses to focus
+    // its hidden textarea. Suppressing focus on touch-synthesized mousedown
+    // keeps the virtual keyboard from popping up or staying trapped open when
+    // tapping the terminal, while desktop mouse clicks and link taps still work.
+    const onMouseDownCapture = () => {
+      if (performance.now() - lastTouchTime < 800 && term.textarea && !term.textarea.disabled) {
+        const ta = term.textarea;
+        ta.disabled = true;
+        queueMicrotask(() => {
+          ta.disabled = false;
+        });
+      }
+    };
+
     host.addEventListener("touchstart", onTouchStart, { passive: true });
     host.addEventListener("touchmove", onTouchMove, { passive: false });
     host.addEventListener("touchend", onTouchEnd, { passive: true });
-    host.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    host.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    host.addEventListener("mousedown", onMouseDownCapture, { capture: true });
 
     return () => {
+      disposed = true;
       stopMomentum();
+      document.removeEventListener("visibilitychange", onWebglVisibility);
       host.removeEventListener("touchstart", onTouchStart);
       host.removeEventListener("touchmove", onTouchMove);
       host.removeEventListener("touchend", onTouchEnd);
-      host.removeEventListener("touchcancel", onTouchEnd);
+      host.removeEventListener("touchcancel", onTouchCancel);
+      host.removeEventListener("mousedown", onMouseDownCapture, { capture: true });
       onData.dispose();
       onResize.dispose();
+      onScroll.dispose();
+      onWriteParsed.dispose();
+      onBufferChange.dispose();
+      detachWebgl();
       readyRef.current = false;
       termRef.current = null;
       fitRef.current = null;
+      setScrolledUp(false);
       term.dispose();
     };
-  }, [isLive, terminal.address, sendBytes]);
+  }, [isLive, terminal.address, sendBytes, dismissKeyboard, updateFontSize]);
+
+  // Apply live font-size changes cleanly without recreating the terminal or stream.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || term.options.fontSize === fontSize) return;
+    term.options.fontSize = fontSize;
+    webglRef.current?.clearTextureAtlas();
+    try {
+      fitRef.current?.fit();
+    } catch {
+      return;
+    }
+    sendResize();
+  }, [fontSize, sendResize]);
 
   // Follow system light/dark appearance while a terminal is open.
   useEffect(() => {
     const mq = colorSchemeQuery();
     const apply = () => {
       const term = termRef.current;
-      if (term) term.options.theme = mq?.matches ? DARK_THEME : LIGHT_THEME;
+      if (term) {
+        term.options.theme = mq?.matches ? DARK_THEME : LIGHT_THEME;
+        webglRef.current?.clearTextureAtlas();
+      }
     };
     apply();
     mq?.addEventListener("change", apply);
@@ -394,7 +655,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
 
     const onStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || overlay || confirmKill) return;
+      if (e.touches.length !== 1 || overlay || confirmKill || menuOpen) return;
       const t = e.touches[0];
       const rect = screen.getBoundingClientRect();
       if (t.clientX - rect.left > 26) return;
@@ -465,32 +726,93 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
       screen.removeEventListener("touchend", finish);
       screen.removeEventListener("touchcancel", finish);
     };
-  }, [onBack, overlay, confirmKill]);
+  }, [onBack, overlay, confirmKill, menuOpen]);
 
   useEffect(() => {
-    if (!confirmKill) return;
+    if (!confirmKill && !menuOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmKill(false);
+      if (e.key === "Escape") {
+        setConfirmKill(false);
+        setMenuOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [confirmKill]);
+  }, [confirmKill, menuOpen]);
 
   // Keep the terminal screen fitted to the visual viewport so the iOS soft
-  // keyboard never covers the keybar or composer.
+  // keyboard never covers the keybar or composer, and restore cleanly on hide.
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
     const sync = () => {
       setViewportHeight(Math.round(vv.height));
+      setViewportOffsetTop(Math.max(0, Math.round(vv.offsetTop)));
+      setViewportKeyboardOpen(window.innerHeight - vv.height > 120);
       if (window.scrollY !== 0) window.scrollTo(0, 0);
     };
     sync();
     vv.addEventListener("resize", sync);
     vv.addEventListener("scroll", sync);
+    window.addEventListener("resize", sync);
     return () => {
       vv.removeEventListener("resize", sync);
       vv.removeEventListener("scroll", sync);
+      window.removeEventListener("resize", sync);
+    };
+  }, []);
+
+  // Track which input (composer or xterm) is focused so the keyboard toggle
+  // and compact keyboard layout stay in sync across iOS and Android.
+  useEffect(() => {
+    const screen = screenRef.current;
+    if (!screen) return;
+    const syncFocus = () => {
+      const active = document.activeElement;
+      if (active && composerInputRef.current && active === composerInputRef.current) {
+        setFocusedInput("composer");
+      } else if (active && termRef.current?.textarea && active === termRef.current.textarea) {
+        setFocusedInput("terminal");
+      } else if (
+        active instanceof HTMLElement &&
+        screen.contains(active) &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA")
+      ) {
+        setFocusedInput("composer");
+      } else {
+        setFocusedInput(null);
+      }
+    };
+    let blurSyncTimer: number | null = null;
+    const onFocusIn = () => {
+      if (blurSyncTimer != null) {
+        window.clearTimeout(blurSyncTimer);
+        blurSyncTimer = null;
+      }
+      syncFocus();
+    };
+    const onFocusOut = () => {
+      lastBlurAtRef.current = performance.now();
+      window.setTimeout(syncFocus, 0);
+      if (blurSyncTimer != null) window.clearTimeout(blurSyncTimer);
+      blurSyncTimer = window.setTimeout(() => {
+        blurSyncTimer = null;
+        const vv = window.visualViewport;
+        if (vv) {
+          setViewportHeight(Math.round(vv.height));
+          setViewportOffsetTop(Math.max(0, Math.round(vv.offsetTop)));
+          setViewportKeyboardOpen(window.innerHeight - vv.height > 120);
+        }
+        if (window.scrollY !== 0) window.scrollTo(0, 0);
+      }, 260);
+    };
+    syncFocus();
+    screen.addEventListener("focusin", onFocusIn);
+    screen.addEventListener("focusout", onFocusOut);
+    return () => {
+      screen.removeEventListener("focusin", onFocusIn);
+      screen.removeEventListener("focusout", onFocusOut);
+      if (blurSyncTimer != null) window.clearTimeout(blurSyncTimer);
     };
   }, []);
 
@@ -546,7 +868,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
   }, [isLive, wakeLockSupported, keepAwake]);
 
-  // Attach stream with automatic reconnect for live terminals.
+  // Attach stream with silent background-resume reconnect for live terminals.
   useEffect(() => {
     if (!isLive) return;
     const term = termRef.current;
@@ -556,8 +878,76 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     let connectedOnce = false;
     let retry = 0;
     let retryTimer: number | null = null;
+    let overlayTimer: number | null = null;
+    let hiddenSince: number | null = document.visibilityState === "hidden" ? Date.now() : null;
+    let pendingCredit = 0;
+    let creditRaf: number | null = null;
+
+    const resetCredit = () => {
+      pendingCredit = 0;
+      if (creditRaf != null) {
+        window.cancelAnimationFrame(creditRaf);
+        creditRaf = null;
+      }
+    };
+
+    const flushCredit = (ws: WebSocket) => {
+      if (creditRaf != null) {
+        window.cancelAnimationFrame(creditRaf);
+        creditRaf = null;
+      }
+      if (pendingCredit <= 0) return;
+      const amount = pendingCredit;
+      pendingCredit = 0;
+      if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+        sendFrame(CREDIT, u32le(amount));
+      }
+    };
+
+    const queueCredit = (ws: WebSocket, bytes: number) => {
+      if (bytes <= 0) return;
+      pendingCredit += bytes;
+      if (pendingCredit >= 32768) {
+        flushCredit(ws);
+        return;
+      }
+      if (creditRaf == null) {
+        creditRaf = window.requestAnimationFrame(() => {
+          creditRaf = null;
+          flushCredit(ws);
+        });
+      }
+    };
+
+    const clearRetryTimer = () => {
+      if (retryTimer != null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const clearOverlayTimer = () => {
+      if (overlayTimer != null) {
+        window.clearTimeout(overlayTimer);
+        overlayTimer = null;
+      }
+    };
+
+    // Only surface the blocking overlay if silent reconnection keeps failing
+    // for several seconds while the screen is actually visible.
+    const armOverlayGrace = () => {
+      if (stopped || fatal || document.visibilityState !== "visible") return;
+      if (overlayTimer != null) return;
+      overlayTimer = window.setTimeout(() => {
+        overlayTimer = null;
+        if (!stopped && !fatal && !readyRef.current && document.visibilityState === "visible") {
+          setOverlay({ title: "Reconnecting…", detail: "Waiting for the terminal", retry: true });
+        }
+      }, 3000);
+    };
 
     const closeSocket = () => {
+      resetCredit();
       const old = wsRef.current;
       wsRef.current = null;
       readyRef.current = false;
@@ -575,24 +965,35 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
 
     const scheduleReconnect = (delay: number) => {
-      if (stopped) return;
-      if (retryTimer != null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
+      if (stopped || fatal) return;
+      clearRetryTimer();
       setConnState("reconnecting");
-      setOverlay({ title: "Reconnecting…", detail: "Waiting for the terminal", retry: true });
+      // While the PWA is backgrounded, don't burn retries or pop an overlay;
+      // visibilitychange/pageshow will reconnect immediately on resume.
+      if (document.visibilityState !== "visible") {
+        clearOverlayTimer();
+        setOverlay(null);
+        return;
+      }
+      armOverlayGrace();
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         connect();
       }, delay);
     };
 
-    const connect = () => {
+    const connect = (options?: { clearOverlay?: boolean }) => {
       if (stopped) return;
+      clearRetryTimer();
       closeSocket();
-      setConnState("connecting");
-      setOverlay(null);
+      setConnState(connectedOnce ? "reconnecting" : "connecting");
+      if (options?.clearOverlay) {
+        clearOverlayTimer();
+        setOverlay(null);
+      }
+      if (connectedOnce && document.visibilityState === "visible") {
+        armOverlayGrace();
+      }
       fatal = false;
       let opened = false;
       try {
@@ -632,6 +1033,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             connectedOnce = true;
             readyRef.current = true;
             sizeControlRef.current = true;
+            clearOverlayTimer();
             setConnState("connected");
             setOverlay(null);
             retry = 0;
@@ -639,6 +1041,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             sendResize();
           } else if (msg.type === "error") {
             fatal = true;
+            clearOverlayTimer();
             const err = (msg.error as { kind?: string; message?: string; hint?: string } | undefined) ?? {};
             if (err.kind === "unauthorized") {
               ws.close();
@@ -664,7 +1067,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             const length = payload.length;
             term.write(payload, () => {
               if (length > 0 && wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
-                sendFrame(CREDIT, u32le(length));
+                queueCredit(ws, length);
               }
             });
             break;
@@ -684,11 +1087,16 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
               reason === "size_control_lost";
             if (recoverable) {
               closeSocket();
-              scheduleReconnect(reason === "size_control_lost" ? 500 : 1500);
+              scheduleReconnect(reason === "size_control_lost" ? 200 : 800);
               return;
             }
             fatal = true;
+            clearOverlayTimer();
             setConnState("closed");
+            if (isProcessExit(info.reason, info.exit_code, info.signal) && paneInfoRef.current) {
+              void autoCloseExitedPane();
+              break;
+            }
             setOverlay({ title: closeMessage(info), detail: `Terminal ${terminal.address}`, retry: false });
             break;
           }
@@ -743,7 +1151,12 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
         wsRef.current = null;
         readyRef.current = false;
         if (fatal) return;
-        const nextDelay = () => Math.min(5000, 500 * 2 ** retry++);
+        if (document.visibilityState !== "visible") {
+          scheduleReconnect(0);
+          return;
+        }
+        const attempt = retry++;
+        const delay = attempt === 0 ? 150 : Math.min(4000, 400 * 2 ** (attempt - 1));
         if (!opened) {
           void getMe()
             .then((info) => {
@@ -751,49 +1164,74 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
               if (!info) {
                 window.dispatchEvent(new Event("herdr-unauthorized"));
               } else {
-                scheduleReconnect(nextDelay());
+                scheduleReconnect(delay);
               }
             })
-            .catch(() => scheduleReconnect(nextDelay()));
+            .catch(() => scheduleReconnect(delay));
           return;
         }
-        scheduleReconnect(nextDelay());
+        scheduleReconnect(delay);
       };
       ws.onerror = () => {
         // onclose handles reconnect.
       };
     };
 
-    const reconnectNow = () => {
+    const reconnectNow = (force = false) => {
       if (stopped || fatal) return;
       const current = wsRef.current;
-      if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+      if (!force && current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
         return;
       }
-      if (retryTimer != null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
+      clearRetryTimer();
       retry = 0;
-      connect();
+      connect({ clearOverlay: true });
     };
 
-    const onOnline = () => reconnectNow();
+    const onResume = () => {
+      const hiddenDuration = hiddenSince != null ? Date.now() - hiddenSince : 0;
+      hiddenSince = null;
+      // After a long background suspend (>= 25s), iOS can leave a dead TCP
+      // WebSocket reporting OPEN until a later timeout; refresh silently now.
+      const staleAfterSuspend = hiddenDuration >= 25_000;
+      reconnectNow(staleAfterSuspend);
+    };
+
+    const onOnline = () => reconnectNow(false);
+    const onPageHide = () => {
+      hiddenSince = Date.now();
+      clearRetryTimer();
+      clearOverlayTimer();
+    };
+    const onPageShow = () => {
+      if (document.visibilityState === "visible") onResume();
+    };
     const onVisibilityReconnect = () => {
-      if (document.visibilityState === "visible") reconnectNow();
+      if (document.visibilityState === "visible") {
+        onResume();
+      } else {
+        hiddenSince = Date.now();
+        clearRetryTimer();
+        clearOverlayTimer();
+      }
     };
 
     window.addEventListener("online", onOnline);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     document.addEventListener("visibilitychange", onVisibilityReconnect);
-    connect();
+    connect({ clearOverlay: true });
     return () => {
       stopped = true;
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
       document.removeEventListener("visibilitychange", onVisibilityReconnect);
-      if (retryTimer != null) window.clearTimeout(retryTimer);
+      clearRetryTimer();
+      clearOverlayTimer();
       closeSocket();
     };
-  }, [isLive, terminal.address, retryNonce, sendFrame, sendResize]);
+  }, [isLive, terminal.address, retryNonce, sendFrame, sendResize, autoCloseExitedPane]);
 
   // Keep xterm fitted to the viewport and tell the core when our grid changes.
   useEffect(() => {
@@ -847,9 +1285,19 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     };
   }, [isLive, terminal.address, sendFrame]);
 
+  // When a live pane exits (e.g. user ran `exit` or Ctrl+D), close the pane
+  // in Herdr and return to the home screen instead of lingering on read-view.
+  useEffect(() => {
+    if (!wasLiveRef.current || isLive || autoClosingRef.current) return;
+    if (!paneInfoRef.current) return;
+    if (isProcessExit(terminal.reason, terminal.exit_code, terminal.signal)) {
+      void autoCloseExitedPane();
+    }
+  }, [isLive, terminal.reason, terminal.exit_code, terminal.signal, autoCloseExitedPane]);
+
   // Finished terminals show their saved screen as text.
   useEffect(() => {
-    if (isLive) {
+    if (isLive || autoClosing || autoClosingRef.current) {
       setRead(null);
       return;
     }
@@ -865,7 +1313,7 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     return () => {
       alive = false;
     };
-  }, [isLive, terminal.address, terminal.finished_ms]);
+  }, [isLive, autoClosing, terminal.address, terminal.finished_ms]);
 
   const interrupt = async () => {
     haptic(8);
@@ -888,11 +1336,33 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     }
   };
 
+  const closePane = async () => {
+    if (!paneInfo || closingPane) return;
+    haptic([12, 40, 18]);
+    dismissKeyboard();
+    setClosingPane(true);
+    setFlash(null);
+    try {
+      await closePaneApi({
+        pane: paneInfo.paneId,
+        space: paneInfo.spaceId,
+        allow_close_space: true,
+      });
+      onPaneClosed?.();
+      if (mountedRef.current) onBack();
+    } catch (err) {
+      setFlash({ tone: "error", text: describeError(err) });
+    } finally {
+      setClosingPane(false);
+    }
+  };
+
   const sendText = async (event: React.FormEvent) => {
     event.preventDefault();
     const text = composer;
     if (!text.trim() || sending) return;
     haptic(6);
+    dismissKeyboard();
     setSending(true);
     setFlash(null);
     try {
@@ -903,6 +1373,44 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     } finally {
       setSending(false);
     }
+  };
+
+  const toggleKeyboard = () => {
+    haptic(5);
+    if (keyboardOpen) {
+      dismissKeyboard();
+      return;
+    }
+    if (performance.now() - lastBlurAtRef.current < 250) return;
+    const term = termRef.current;
+    if (term) {
+      if (term.textarea) term.textarea.disabled = false;
+      term.focus();
+    }
+  };
+
+  const onBottomTouchStart = (e: React.TouchEvent) => {
+    if (!keyboardOpen || e.touches.length !== 1) {
+      bottomSwipeRef.current = null;
+      return;
+    }
+    bottomSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  };
+
+  const onBottomTouchMove = (e: React.TouchEvent) => {
+    const start = bottomSwipeRef.current;
+    if (!start || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - start.x;
+    const dy = e.touches[0].clientY - start.y;
+    if (dy > 26 && dy > Math.abs(dx) * 1.4) {
+      bottomSwipeRef.current = null;
+      haptic(5);
+      dismissKeyboard();
+    }
+  };
+
+  const onBottomTouchEnd = () => {
+    bottomSwipeRef.current = null;
   };
 
   const specialKeys: { label: string; bytes: string }[] = [
@@ -920,36 +1428,223 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
     { label: "⏎", bytes: "\r" },
   ];
 
+  const isReconnecting = isLive && (connState === "connecting" || connState === "reconnecting");
+  const subtitleTone = isReconnecting ? "tone-sync" : `tone-${badge.tone}`;
+
   return (
     <div
-      className="terminal-screen"
+      className={`terminal-screen ${keyboardOpen ? "keyboard-open" : ""}`}
       ref={screenRef}
-      style={viewportHeight ? { height: `${viewportHeight}px` } : undefined}
+      style={
+        viewportHeight
+          ? {
+              height: `${viewportHeight}px`,
+              top: viewportOffsetTop > 0 ? `${viewportOffsetTop}px` : undefined,
+            }
+          : undefined
+      }
     >
-      <header className="term-header">
-        <button className="back-button" onClick={onBack} aria-label="Back to terminals">
-          ‹
+      <header
+        className="term-header"
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          if (menuOpen) setMenuOpen(false);
+          if (keyboardOpen) dismissKeyboard();
+        }}
+      >
+        <button type="button" className="back-button" onClick={onBack} aria-label="Back to terminals">
+          <svg
+            viewBox="0 0 24 24"
+            width="23"
+            height="23"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M15 18l-6-6 6-6" />
+          </svg>
         </button>
-        <AgentIcon terminal={terminal} size="sm" />
-        <div className="term-title">
-          <div className="term-name">{title}</div>
-          <div className="term-address">
-            {terminal.address}
-            {isLive && connState !== "connected" ? ` · ${connState}` : ""}
+
+        <div className="term-identity">
+          <AgentIcon terminal={terminal} size="sm" />
+          <div className="term-title">
+            <div className="term-name">{title}</div>
+            <div className={`term-subtitle ${subtitleTone}`}>
+              {isReconnecting ? (
+                <span className="term-spinner" aria-hidden="true" />
+              ) : (
+                <span className={`term-status-dot ${badge.tone}`} aria-hidden="true" />
+              )}
+              <span className="term-status-text">
+                {isReconnecting
+                  ? connState === "connecting"
+                    ? "Connecting…"
+                    : "Reconnecting…"
+                  : badge.word}
+              </span>
+              <span className="term-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="term-addr">{terminal.address}</span>
+            </div>
           </div>
         </div>
-        <span className={`badge ${badge.tone}`}>{badge.word}</span>
-        {isLive && (
-          <>
-            <button className="term-action" onClick={() => void interrupt()}>
-              Stop
+
+        {isLive ? (
+          <div className="term-menu-anchor">
+            <button
+              type="button"
+              className={`term-more-btn ${menuOpen ? "open" : ""}`}
+              aria-label="Terminal actions"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => {
+                haptic(5);
+                dismissKeyboard();
+                setMenuOpen((v) => !v);
+              }}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <circle cx="5.5" cy="12" r="1.75" />
+                <circle cx="12" cy="12" r="1.75" />
+                <circle cx="18.5" cy="12" r="1.75" />
+              </svg>
             </button>
-            <button className="term-action danger" onClick={() => setConfirmKill(true)}>
-              Kill
-            </button>
-          </>
+
+            {menuOpen && (
+              <div className="term-menu" role="menu" aria-label="Terminal actions">
+                <div className="term-menu-stepper" role="group" aria-label="Text size">
+                  <button
+                    type="button"
+                    className="term-step-btn"
+                    disabled={fontSize <= MIN_TERM_FONT_SIZE}
+                    aria-label="Decrease text size"
+                    onClick={() => {
+                      haptic(4);
+                      updateFontSize(fontSize - 1);
+                    }}
+                  >
+                    A−
+                  </button>
+                  <button
+                    type="button"
+                    className="term-step-value"
+                    title="Reset text size"
+                    aria-label={`Text size ${fontSize}px, tap to reset`}
+                    onClick={() => {
+                      haptic(4);
+                      updateFontSize(defaultTerminalFontSize());
+                    }}
+                  >
+                    {fontSize}px
+                  </button>
+                  <button
+                    type="button"
+                    className="term-step-btn"
+                    disabled={fontSize >= MAX_TERM_FONT_SIZE}
+                    aria-label="Increase text size"
+                    onClick={() => {
+                      haptic(4);
+                      updateFontSize(fontSize + 1);
+                    }}
+                  >
+                    A+
+                  </button>
+                </div>
+                <div className="term-menu-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="term-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void interrupt();
+                  }}
+                >
+                  <span>Stop</span>
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="17"
+                    height="17"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="9" />
+                    <rect x="9" y="9" width="6" height="6" rx="1.2" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="term-menu-item"
+                  onClick={() => {
+                    haptic(5);
+                    setMenuOpen(false);
+                    setOverlay(null);
+                    setRetryNonce((n) => n + 1);
+                  }}
+                >
+                  <span>Reconnect</span>
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="17"
+                    height="17"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <path d="M21 3v6h-6" />
+                  </svg>
+                </button>
+                <div className="term-menu-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="term-menu-item destructive"
+                  disabled={closingPane}
+                  onClick={() => {
+                    haptic(6);
+                    setMenuOpen(false);
+                    dismissKeyboard();
+                    setConfirmKill(true);
+                  }}
+                >
+                  <span>{paneInfo ? "Close Pane" : "Kill Terminal"}</span>
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="17"
+                    height="17"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M9.5 9.5l5 5M14.5 9.5l-5 5" />
+                  </svg>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="term-header-spacer" aria-hidden="true" />
         )}
       </header>
+
+      {menuOpen && <div className="term-menu-backdrop" aria-hidden="true" onClick={() => setMenuOpen(false)} />}
 
       {flash && (
         <div className={`flash ${flash.tone}`} role="status">
@@ -964,6 +1659,35 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
         <>
           <div className="terminal-stage">
             <div className="terminal-host" ref={hostRef} />
+            {scrolledUp && !overlay && (
+              <button
+                type="button"
+                className="scroll-bottom-btn"
+                aria-label="Scroll to bottom"
+                title="Scroll to bottom"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  haptic(5);
+                  termRef.current?.scrollToBottom();
+                  setScrolledUp(false);
+                }}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="18"
+                  height="18"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 5v14M6 13l6 6 6-6" />
+                </svg>
+              </button>
+            )}
             {overlay && (
               <div className="term-overlay">
                 <div className="overlay-card">
@@ -990,49 +1714,89 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             )}
           </div>
 
-          <div className="keybar" aria-label="Terminal keys">
-            {specialKeys.map((key) => (
+          <div
+            className="keybar-bar"
+            onTouchStart={onBottomTouchStart}
+            onTouchMove={onBottomTouchMove}
+            onTouchEnd={onBottomTouchEnd}
+            onTouchCancel={onBottomTouchEnd}
+          >
+            <div className="keybar" aria-label="Terminal keys">
+              {specialKeys.map((key) => (
+                <button
+                  key={key.label}
+                  type="button"
+                  className="key-button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    haptic(5);
+                    sendBytes(key.bytes);
+                  }}
+                >
+                  {key.label}
+                </button>
+              ))}
+              {wakeLockSupported && (
+                <button
+                  type="button"
+                  className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
+                  aria-pressed={keepAwake}
+                  aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
+                  title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    haptic(6);
+                    const next = !keepAwake;
+                    setKeepAwake(next);
+                    saveWakeLockPref(next);
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                  </svg>
+                  <span>Awake</span>
+                </button>
+              )}
+            </div>
+            <div className="keybar-pinned">
               <button
-                key={key.label}
                 type="button"
-                className="key-button"
-                onPointerDown={(e) => e.preventDefault()}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  haptic(5);
-                  sendBytes(key.bytes);
-                }}
+                className={`key-button key-kbd ${keyboardOpen ? "active" : ""}`}
+                aria-label={keyboardOpen ? "Hide keyboard" : "Open terminal keyboard"}
+                title={keyboardOpen ? "Hide keyboard" : "Type directly into terminal"}
+                onPointerDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+                onMouseDown={keyboardOpen ? (e) => e.preventDefault() : undefined}
+                onClick={toggleKeyboard}
               >
-                {key.label}
+                {keyboardOpen ? (
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="4" width="19" height="11" rx="2" />
+                    <path d="M6 8h.01M9.5 8h.01M13 8h.01M16.5 8h.01M7.5 11.5h9" />
+                    <path d="M9 18.5l3 3 3-3" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="5.5" width="19" height="13" rx="2.2" />
+                    <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M17 13h.01M9.5 15h5" />
+                  </svg>
+                )}
               </button>
-            ))}
-            {wakeLockSupported && (
-              <button
-                type="button"
-                className={`key-button key-toggle ${keepAwake && wakeLockActive ? "active" : ""}`}
-                aria-pressed={keepAwake}
-                aria-label={keepAwake ? "Keep screen awake: on" : "Keep screen awake: off"}
-                title={keepAwake ? "Keeping screen awake (tap to allow sleep)" : "Keep screen awake while viewing terminal"}
-                onPointerDown={(e) => e.preventDefault()}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  haptic(6);
-                  const next = !keepAwake;
-                  setKeepAwake(next);
-                  saveWakeLockPref(next);
-                }}
-              >
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                </svg>
-                <span>Awake</span>
-              </button>
-            )}
+            </div>
           </div>
 
-          <form className="composer" onSubmit={sendText}>
+          <form
+            className="composer"
+            onSubmit={sendText}
+            onTouchStart={onBottomTouchStart}
+            onTouchMove={onBottomTouchMove}
+            onTouchEnd={onBottomTouchEnd}
+            onTouchCancel={onBottomTouchEnd}
+          >
             <input
+              ref={composerInputRef}
               value={composer}
               onChange={(e) => setComposer(e.target.value)}
               placeholder="Message or command…"
@@ -1049,6 +1813,10 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
             </button>
           </form>
         </>
+      ) : autoClosing ? (
+        <div className="read-view">
+          <div className="muted read-loading">Closing pane…</div>
+        </div>
       ) : (
         <div className="read-view">
           <div className="finished-banner">
@@ -1072,27 +1840,63 @@ export default function TerminalView({ terminal, onBack }: { terminal: TerminalR
           >
             <div className="alert-body">
               <div className="alert-title" id="kill-alert-title">
-                Kill terminal?
+                {paneInfo
+                  ? paneInfo.isOnlyPaneInSpace
+                    ? "Close pane & space?"
+                    : "Close pane?"
+                  : "Kill terminal?"}
               </div>
               <div className="alert-detail" id="kill-alert-detail">
-                This ends {terminal.address} and any running process inside it.
+                {paneInfo
+                  ? paneInfo.isOnlyPaneInSpace
+                    ? `${title} (${terminal.address}) is the last pane in ${paneInfo.spaceName}. Closing it will end the process and close the space.`
+                    : `Closes ${title} (${terminal.address}) and ends its running process.`
+                  : `This ends ${terminal.address} and any running process inside it.`}
               </div>
             </div>
-            <div className="alert-actions">
-              <button type="button" className="alert-action cancel" autoFocus onClick={() => setConfirmKill(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="alert-action destructive"
-                onClick={() => {
-                  setConfirmKill(false);
-                  void kill();
-                }}
-              >
-                Kill
-              </button>
-            </div>
+            {paneInfo ? (
+              <div className="alert-actions stacked">
+                <button
+                  type="button"
+                  className="alert-action destructive"
+                  onClick={() => {
+                    setConfirmKill(false);
+                    void closePane();
+                  }}
+                >
+                  {paneInfo.isOnlyPaneInSpace ? "Close pane & space" : "Close pane"}
+                </button>
+                <button
+                  type="button"
+                  className="alert-action"
+                  onClick={() => {
+                    setConfirmKill(false);
+                    void kill();
+                  }}
+                >
+                  Kill process only
+                </button>
+                <button type="button" className="alert-action cancel" autoFocus onClick={() => setConfirmKill(false)}>
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <div className="alert-actions">
+                <button type="button" className="alert-action cancel" autoFocus onClick={() => setConfirmKill(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="alert-action destructive"
+                  onClick={() => {
+                    setConfirmKill(false);
+                    void kill();
+                  }}
+                >
+                  Kill
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
