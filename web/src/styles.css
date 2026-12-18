@@ -1968,24 +1968,21 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
 
 .composer-attachments {
   position: absolute;
-  left: calc(2px + var(--safe-left));
-  right: calc(2px + var(--safe-right));
-  bottom: 100%;
+  left: calc(10px + var(--safe-left));
+  right: calc(10px + var(--safe-right));
+  bottom: calc(100% + 8px);
   z-index: 25;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: min(36vh, 210px);
-  overflow-y: auto;
-  padding: 8px;
-  transform-origin: bottom center;
+  flex-wrap: wrap;
+  gap: 8px;
+  transform-origin: bottom left;
   animation: composer-attachment-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes composer-attachment-enter {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.98);
+    transform: translateY(8px) scale(0.92);
   }
   to {
     opacity: 1;
@@ -1994,91 +1991,27 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
 }
 
 .composer-attachment {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 6px 4px 6px 10px;
-  border-radius: 16px;
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border: 0;
+  border-radius: 13px;
   background: var(--glass-menu-bg);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
   box-shadow: var(--glass-shadow);
-}
-
-.composer-attachment-icon {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-  background: var(--accent-soft);
   color: var(--accent);
-}
-
-.composer-attachment-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.composer-attachment-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.composer-attachment-path {
-  min-width: 0;
-  font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.composer-attachment-path::-webkit-scrollbar {
-  display: none;
-}
-
-.composer-attachment-actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-}
-
-.composer-attachment-action {
-  width: 32px;
-  height: 32px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   padding: 0;
+  transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1), background 140ms ease;
 }
 
-.composer-attachment-action:hover,
-.composer-attachment-action:active {
-  background: var(--glass-menu-hover);
-  color: var(--text);
+.composer-attachment:active {
+  transform: scale(0.9);
+  background: var(--glass-tint-bg);
 }
 
 @media (pointer: coarse) {

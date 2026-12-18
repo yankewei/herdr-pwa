@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from "react";
 import { haptic, saveWakeLockPref } from "../native";
 import type { ComposerAttachment } from "./composer";
 import { SPECIAL_KEYS } from "./protocol";
@@ -54,31 +53,6 @@ export default function TerminalInputBar({
   onTouchMove,
   onTouchEnd,
 }: TerminalInputBarProps) {
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current != null) window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
-
-  const copyAttachmentPath = async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path);
-      haptic(4);
-      setCopiedPath(path);
-      if (copiedTimerRef.current != null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        copiedTimerRef.current = null;
-        setCopiedPath(null);
-      }, 1600);
-    } catch {
-      // The full path is also selectable, so copying still works without clipboard access.
-    }
-  };
-
   if (observeOnly) {
     return (
       <div className="observe-bar" role="status">
@@ -223,93 +197,33 @@ export default function TerminalInputBar({
         {attachments.length > 0 && (
           <div className="composer-attachments" aria-label="Attached files">
             {attachments.map((attachment) => (
-              <div className="composer-attachment" key={attachment.path}>
-                <span className="composer-attachment-icon" aria-hidden="true">
-                  <svg
-                    viewBox="0 0 24 24"
-                    width="15"
-                    height="15"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect x="3" y="4" width="18" height="16" rx="3" />
-                    <circle cx="8.5" cy="9.5" r="1.5" />
-                    <path d="M21 16l-5-5-9 9" />
-                  </svg>
-                </span>
-                <div className="composer-attachment-body">
-                  <span className="composer-attachment-name">{attachment.name}</span>
-                  <code className="composer-attachment-path" title={attachment.path}>
-                    {attachment.path}
-                  </code>
-                </div>
-                <div className="composer-attachment-actions">
-                  <button
-                    type="button"
-                    className="composer-attachment-action"
-                    aria-label={copiedPath === attachment.path ? "Path copied" : "Copy path"}
-                    title={copiedPath === attachment.path ? "Copied" : "Copy path"}
-                    onClick={() => void copyAttachmentPath(attachment.path)}
-                  >
-                    {copiedPath === attachment.path ? (
-                      <svg
-                        viewBox="0 0 24 24"
-                        width="16"
-                        height="16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M20 6L9 17l-5-5" />
-                      </svg>
-                    ) : (
-                      <svg
-                        viewBox="0 0 24 24"
-                        width="16"
-                        height="16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <rect x="9" y="9" width="12" height="12" rx="2" />
-                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                      </svg>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="composer-attachment-action"
-                    aria-label={`Remove ${attachment.name}`}
-                    title="Remove attachment"
-                    onClick={() => {
-                      haptic(5);
-                      onRemoveAttachment(attachment.path);
-                    }}
-                  >
-                    <svg
-                      viewBox="0 0 24 24"
-                      width="16"
-                      height="16"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.2"
-                      strokeLinecap="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M6 6l12 12M18 6L6 18" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
+              <button
+                key={attachment.path}
+                type="button"
+                className="composer-attachment"
+                aria-label={`Remove ${attachment.name}`}
+                title={`Remove ${attachment.name}`}
+                onClick={() => {
+                  haptic(5);
+                  onRemoveAttachment(attachment.path);
+                }}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="19"
+                  height="19"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="4" width="18" height="16" rx="3" />
+                  <circle cx="8.5" cy="9.5" r="1.5" />
+                  <path d="M21 16l-5-5-9 9" />
+                </svg>
+              </button>
             ))}
           </div>
         )}
