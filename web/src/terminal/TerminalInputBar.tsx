@@ -107,7 +107,7 @@ export default function TerminalInputBar({
   }
 
   return (
-    <>
+    <div className="terminal-input-dock">
       <div
         className="keybar-bar"
         onTouchStart={onTouchStart}
@@ -392,6 +392,6 @@ export default function TerminalInputBar({
           </button>
         </div>
       </form>
-    </>
+    </div>
   );
 }
