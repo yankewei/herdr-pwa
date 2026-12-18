@@ -41,6 +41,10 @@ pub struct Config {
     /// Optional VAPID subject (`mailto:...` or `https://...`) for Web Push.
     #[serde(default)]
     pub push_subject: String,
+    /// Allow the managed background service to check GitHub Releases and
+    /// re-exec itself after installing a newer version. Defaults to true.
+    #[serde(default)]
+    pub auto_update: Option<bool>,
 }
 
 fn default_listen() -> String {
@@ -57,6 +61,7 @@ impl Default for Config {
             core_socket: None,
             session: None,
             push_subject: String::new(),
+            auto_update: None,
         }
     }
 }
@@ -89,6 +94,20 @@ impl Config {
     pub fn explicit_public_url(&self) -> Option<String> {
         let configured = self.public_url.trim().trim_end_matches('/');
         (!configured.is_empty()).then(|| configured.to_string())
+    }
+
+    /// Whether the managed background service may self-update.
+    pub fn auto_update_enabled(&self) -> bool {
+        if let Ok(value) = std::env::var("HERDR_PWA_AUTO_UPDATE") {
+            let normalized = value.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "0" | "false" | "off" | "no" | "disabled") {
+                return false;
+            }
+            if matches!(normalized.as_str(), "1" | "true" | "on" | "yes" | "enabled") {
+                return true;
+            }
+        }
+        self.auto_update.unwrap_or(true)
     }
 
     /// Effective Cloudflare Worker relay URL, without a trailing slash.
@@ -594,5 +613,13 @@ ingress:
             ..Config::default()
         };
         assert_eq!(explicit_wins.resolved_public_url(), Some(("https://custom.example.com".into(), "config")));
+    }
+
+    #[test]
+    fn auto_update_can_be_disabled_in_config() {
+        let cfg: Config = toml::from_str("auto_update = false\n").unwrap();
+        assert_eq!(cfg.auto_update, Some(false));
+        let enabled = Config { auto_update: Some(true), ..Config::default() };
+        assert_eq!(enabled.auto_update, Some(true));
     }
 }

@@ -73,6 +73,7 @@ Create `~/.config/herdr-pwa/bridge.toml` only to override a default. See [bridge
 | `core_socket` | auto | Path to the `herdr-core` socket or named pipe. |
 | `session` | `default` | `herdr-core` session name (`HC_SESSION`). |
 | `push_subject` | auto | VAPID contact (`mailto:...` or `https://...`). Defaults to `public_url` when HTTPS, otherwise a fallback `mailto:`. |
+| `auto_update` | `true` | Let the managed background bridge check GitHub Releases every 12 hours, verify the checksum, replace its binary atomically, and re-exec itself. |
 
 The bridge finds the core endpoint in this order: `core_socket`, then `HC_SOCKET` when no session is set, then the socket in the `herdr-core` config file, then the default runtime/state socket for the session.
 
@@ -81,6 +82,8 @@ Environment variables:
 - `HERDR_PWA_CONFIG` — config path read by `scripts/dev.sh`; the CLI also accepts `--config`.
 - `HERDR_PWA_STATE` — state directory, default `~/.local/state/herdr-pwa` on Unix and `%LOCALAPPDATA%\herdr-pwa` on Windows.
 - `HC_SESSION` / `HC_SOCKET` — select the `herdr-core` session.
+- `HERDR_PWA_AUTO_UPDATE` — set to `0` / `false` to disable automatic bridge updates for CLI and foreground runs. Managed LaunchAgent/systemd services do not inherit shell environment variables; use `auto_update = false` in `bridge.toml` for those.
+- `HERDR_REPO` — GitHub `owner/name` repository used by `herdr-bridge update` and auto-updates (defaults to `yankewei/herdr-pwa`). For a managed service, set it in the service unit/plist environment.
 
 ### Self-host the Cloudflare Worker relay
 
@@ -133,6 +136,7 @@ herdr-bridge service start|stop|install|uninstall
 herdr-bridge devices                  paired devices (no tokens)
 herdr-bridge code [--new] [--existing] [--public] [--json] [--qr-dir DIR]
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge update [--check] [--version VERSION] [--force] [--no-restart]
 ```
 
 Every subcommand accepts `--config <PATH>`. Examples:
@@ -143,7 +147,11 @@ herdr-bridge code --new --json --qr-dir /tmp/herdr-qr           # prefers Wi-Fi 
 herdr-bridge code --new --public --json --qr-dir /tmp/herdr-qr  # prefers HTTPS URL
 herdr-bridge devices
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge update                    # download, verify, replace, and restart the managed service
+herdr-bridge update --check            # only check whether a newer release exists
 ```
+
+Automatic updates are on by default for the managed background service: every 12 hours it checks the latest GitHub Release, verifies `checksums.txt`, replaces the executable atomically, and re-execs itself. Set `auto_update = false` in `bridge.toml` or `HERDR_PWA_AUTO_UPDATE=0` to disable.
 
 ### How it works
 
@@ -213,6 +221,7 @@ crates/herdr-bridge/src/
   server.rs    axum HTTP and WebSocket routes, auth, heartbeat, revocation, embedded PWA assets
   service.rs   health checks and background process lifecycle
   setup.rs     embedded Herdr mod installer and macOS launchd / Linux systemd auto-start
+  update.rs    GitHub Release checks, checksum-verified atomic self-update, and auto-restart
 web/src/
   App.tsx            pairing flow, terminal list, event store, visibility sync, and notification deep links
   app/router.ts      URL routes and pane-id <-> terminal-address mapping for deep links

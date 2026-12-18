@@ -9,6 +9,7 @@ mod server;
 mod service;
 mod setup;
 mod state;
+mod update;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -57,6 +58,24 @@ enum Cmd {
     },
     /// Revoke a paired device by id or id prefix.
     Revoke { device: String },
+    /// Internal: refresh the embedded Herdr app mod from this executable.
+    #[command(name = "__refresh-mod", hide = true)]
+    RefreshMod,
+    /// Check for or install a newer herdr-bridge release from GitHub.
+    Update {
+        /// Report whether an update is available without downloading it.
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag or version (for example v0.2.0 or 0.2.0).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Reinstall even when the target version is already installed.
+        #[arg(long)]
+        force: bool,
+        /// Do not restart a running bridge after updating.
+        #[arg(long)]
+        no_restart: bool,
+    },
     /// Start, stop, or configure OS auto-start for the background bridge.
     Service {
         #[command(subcommand)]
@@ -99,8 +118,29 @@ fn print_json(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn reexec(exe: &std::path::Path) -> Result<()> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe).args(&args).exec();
+        Err(anyhow!("restart {}: {err}", exe.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new(exe).args(&args).spawn().with_context(|| format!("restart {}", exe.display()))?;
+        std::process::exit(0);
+    }
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.cmd, Cmd::RefreshMod) {
+        let app_home = setup::herdr_app_home();
+        let (mod_path, _) = setup::install_mod(&app_home)?;
+        println!("{}", mod_path.display());
+        return Ok(());
+    }
     let (config, config_path) = config::Config::load(cli.config.as_deref())?;
     let state_dir = service::state_dir();
 
@@ -111,9 +151,12 @@ async fn run() -> Result<()> {
                 bail!("bridge is already running for {}", config.listen);
             }
             service::write_pid(&state_dir, managed)?;
-            let result = server::serve(config, state_dir.clone()).await;
+            let result = server::serve(config, state_dir.clone(), managed).await;
             service::remove_pid(&state_dir);
-            result
+            match result? {
+                server::ServeOutcome::Exited => Ok(()),
+                server::ServeOutcome::Restart(exe) => reexec(&exe),
+            }
         }
         Cmd::Status => {
             let status = service::status_json(&config_path, &config, &state_dir).await;
@@ -154,6 +197,43 @@ async fn run() -> Result<()> {
             Some(id) => print_json(&json!({"revoked": id})),
             None => bail!("no paired device matches {device:?}"),
         },
+        Cmd::RefreshMod => unreachable!("handled before loading config"),
+        Cmd::Update { check, version, force, no_restart } => {
+            let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
+            let opts = update::UpdateOptions::production(exe.clone())?;
+            let request = update::UpdateRequest { version, check_only: check, force };
+            let mut outcome = update::run_update(&opts, &request).await?;
+            if outcome.updated {
+                if let Err(err) = update::refresh_embedded_mod(&exe) {
+                    eprintln!("herdr-bridge: failed to refresh Herdr mod: {err:#}");
+                }
+                let status = service::status_json(&config_path, &config, &state_dir).await;
+                let running = status["running"].as_bool() == Some(true);
+                let managed = status["managed"].as_bool() == Some(true);
+                if running {
+                    if no_restart || !managed {
+                        outcome.restart_required = true;
+                    } else if setup::has_os_autostart() {
+                        if !setup::autostart_uses_exe(&exe) {
+                            eprintln!(
+                                "herdr-bridge: the running service uses a different executable path; restart it manually"
+                            );
+                            outcome.restart_required = true;
+                        } else {
+                            let restarted = setup::restart_autostart(&config, &state_dir).await?;
+                            outcome.restarted = restarted;
+                            outcome.restart_required = !restarted;
+                        }
+                    } else {
+                        service::stop_service(&config_path, &config, &state_dir).await?;
+                        service::start_service_with_exe(&exe, cli.config.as_deref(), &config_path, &config, &state_dir)
+                            .await?;
+                        outcome.restarted = true;
+                    }
+                }
+            }
+            print_json(&serde_json::to_value(outcome)?)
+        }
         Cmd::Service { action } => {
             let status = match action {
                 ServiceCmd::Start => {

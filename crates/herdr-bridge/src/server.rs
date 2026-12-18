@@ -6,6 +6,8 @@ use crate::core::{self, ApiError, Frame};
 use crate::push::{self, PushService, VisibilityTracker};
 use crate::relay::{self, RelayHandle};
 use crate::state::{self, PushPrefs, PushSubscription};
+use crate::update;
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -828,15 +830,40 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
+pub enum ServeOutcome {
+    Exited,
+    Restart(PathBuf),
+}
+
+pub async fn serve(config: Config, state_dir: PathBuf, managed: bool) -> anyhow::Result<ServeOutcome> {
     let addr = config.listen_addr()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let lan_url = config.lan_url();
     let public_url = config.resolved_public_url();
     let app_state = AppState::new(config, state_dir);
+    let auto_update_enabled = managed && app_state.config.auto_update_enabled();
     if let Err(err) = app_state.push.ensure_vapid().await {
         eprintln!("herdr-bridge: failed to initialize VAPID keys: {err:#}");
     }
+    let restart_notify = Arc::new(tokio::sync::Notify::new());
+    let restart_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let update_task = if auto_update_enabled {
+        match std::env::current_exe().context("locate herdr-bridge executable") {
+            Ok(exe) => {
+                let notify = restart_notify.clone();
+                let slot = restart_path.clone();
+                Some(tokio::spawn(async move {
+                    update::auto_update_loop(exe, notify, slot).await;
+                }))
+            }
+            Err(err) => {
+                eprintln!("herdr-bridge: auto-update disabled: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let watcher_task = tokio::spawn(push::run_watcher(app_state.push.clone()));
     let relay_task =
         tokio::spawn(relay::run_relay(app_state.config.clone(), app_state.state_dir.clone(), app_state.relay.clone()));
@@ -848,11 +875,30 @@ pub async fn serve(config: Config, state_dir: PathBuf) -> anyhow::Result<()> {
     if let Some((url, source)) = public_url {
         println!("public URL: {url} ({source})");
     }
-    let serve_result = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await;
+    let mut serve_fut =
+        Box::pin(async move { axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await });
+    let mut restart_exe: Option<PathBuf> = None;
+    let serve_result = if update_task.is_some() {
+        tokio::select! {
+            result = &mut serve_fut => result,
+            _ = restart_notify.notified() => {
+                restart_exe = restart_path.lock().ok().and_then(|mut slot| slot.take());
+                Ok(())
+            }
+        }
+    } else {
+        serve_fut.await
+    };
+    if let Some(task) = update_task {
+        task.abort();
+    }
     relay_task.abort();
     watcher_task.abort();
     serve_result?;
-    Ok(())
+    Ok(match restart_exe {
+        Some(exe) => ServeOutcome::Restart(exe),
+        None => ServeOutcome::Exited,
+    })
 }
 
 async fn shutdown_signal() {

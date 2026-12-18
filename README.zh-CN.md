@@ -73,6 +73,7 @@ scripts/install.sh
 | `core_socket` | 自动 | `herdr-core` socket 或 named pipe 路径。 |
 | `session` | `default` | `herdr-core` 会话名（`HC_SESSION`）。 |
 | `push_subject` | 自动 | VAPID 联系方式（`mailto:...` 或 `https://...`）。默认为 `public_url`（HTTPS 时），否则使用回退的 `mailto:`。 |
+| `auto_update` | `true` | 允许后台托管服务每 12 小时检查 GitHub Release，校验 checksum 后原子替换二进制并重新执行自身。 |
 
 桥接程序按以下顺序查找 core 端点：`core_socket`、未配置会话时的 `HC_SOCKET`、`herdr-core` 配置文件中的 socket、会话默认的 runtime/state socket。
 
@@ -81,6 +82,8 @@ scripts/install.sh
 - `HERDR_PWA_CONFIG` — `scripts/dev.sh` 读取的配置路径；CLI 也接受 `--config`。
 - `HERDR_PWA_STATE` — 状态目录，Unix 默认 `~/.local/state/herdr-pwa`，Windows 默认 `%LOCALAPPDATA%\herdr-pwa`。
 - `HC_SESSION` / `HC_SOCKET` — 选择 `herdr-core` 会话。
+- `HERDR_PWA_AUTO_UPDATE` — 设为 `0` / `false` 可关闭 CLI 或前台运行的自动更新。LaunchAgent/systemd 托管服务不会继承 shell 环境变量，请在 `bridge.toml` 中设置 `auto_update = false`。
+- `HERDR_REPO` — `herdr-bridge update` 与自动更新使用的 GitHub `owner/name` 仓库（默认 `yankewei/herdr-pwa`）。托管服务请在对应的 unit/plist 环境中设置。
 
 ### 自托管 Cloudflare Worker relay
 
@@ -131,6 +134,7 @@ herdr-bridge service start|stop|install|uninstall
 herdr-bridge devices                  已配对的设备（不含 token）
 herdr-bridge code [--new] [--existing] [--public] [--json] [--qr-dir DIR]
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge update [--check] [--version VERSION] [--force] [--no-restart]
 ```
 
 所有子命令都接受 `--config <PATH>`。示例：
@@ -141,7 +145,11 @@ herdr-bridge code --new --json --qr-dir /tmp/herdr-qr           # 优先 Wi-Fi �
 herdr-bridge code --new --public --json --qr-dir /tmp/herdr-qr  # 优先 HTTPS URL
 herdr-bridge devices
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge update                    # 下载、校验、替换并重启托管服务
+herdr-bridge update --check            # 仅检查是否有新版本
 ```
+
+托管后台服务默认开启自动更新：每 12 小时检查最新 GitHub Release，校验 `checksums.txt`，原子替换可执行文件并重新执行自身。在 `bridge.toml` 中设置 `auto_update = false` 或设置 `HERDR_PWA_AUTO_UPDATE=0` 可关闭。
 
 ### 工作原理
 
@@ -211,6 +219,7 @@ crates/herdr-bridge/src/
   server.rs    axum HTTP/WebSocket 路由、鉴权、心跳、吊销、内嵌 PWA 资源
   service.rs   健康检查与后台进程生命周期
   setup.rs     内嵌 Herdr mod 安装器与 macOS launchd / Linux systemd 自启动
+  update.rs    GitHub Release 检查、校验 checksum 的原子自更新与自动重启
 web/src/
   App.tsx            配对流程、终端列表、事件存储、可见性同步与通知深链
   app/router.ts      深链使用的 URL 路由与 pane id <-> terminal address 映射

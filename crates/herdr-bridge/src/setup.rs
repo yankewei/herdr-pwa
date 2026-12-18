@@ -142,7 +142,95 @@ pub fn stop_os_service_if_installed() {
 /// Install and start an OS login auto-start service (LaunchAgent on macOS,
 /// user systemd service on Linux). Falls back to `service start` when systemd
 /// is unavailable (e.g. inside a container).
+pub fn has_os_autostart() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        launchd_plist_path().is_some_and(|path| path.is_file())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        systemd_unit_path().is_some_and(|path| path.is_file())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Whether the installed OS auto-start definition currently runs `exe`.
+#[cfg(target_os = "macos")]
+pub fn autostart_uses_exe(exe: &Path) -> bool {
+    let Some(plist) = launchd_plist_path() else { return false };
+    let Ok(text) = std::fs::read_to_string(plist) else { return false };
+    text.contains(&format!("<string>{}</string>", xml_escape(&exe.display().to_string())))
+}
+
+#[cfg(target_os = "linux")]
+pub fn autostart_uses_exe(exe: &Path) -> bool {
+    let Some(unit) = systemd_unit_path() else { return false };
+    let Ok(text) = std::fs::read_to_string(unit) else { return false };
+    let needle = systemd_quote(&exe.display().to_string());
+    text.lines().any(|line| line.trim_start().starts_with("ExecStart=") && line.contains(needle.as_str()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn autostart_uses_exe(_exe: &Path) -> bool {
+    false
+}
+
+/// Restart the already-installed OS auto-start unit without rewriting its
+/// executable path, arguments, or environment.
+pub async fn restart_autostart(config: &Config, state_dir: &Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if !launchd_plist_path().is_some_and(|path| path.is_file()) {
+            return Ok(false);
+        }
+        let target = launchd_domain_target();
+        let output = std::process::Command::new("launchctl")
+            .args(["kickstart", "-k", &target])
+            .output()
+            .context("run launchctl kickstart")?;
+        if !output.status.success() {
+            bail!("launchctl kickstart failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        wait_until_healthy(config, state_dir).await?;
+        Ok(true)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !systemd_unit_path().is_some_and(|path| path.is_file()) {
+            return Ok(false);
+        }
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "restart", SYSTEMD_UNIT])
+            .output()
+            .context("run systemctl restart")?;
+        if !output.status.success() {
+            bail!("systemctl restart failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        wait_until_healthy(config, state_dir).await?;
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (config, state_dir);
+        Ok(false)
+    }
+}
+
 pub async fn install_autostart(
+    explicit_config: Option<&Path>,
+    config_path: &Path,
+    config: &Config,
+    state_dir: &Path,
+) -> Result<Value> {
+    let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
+    install_autostart_with_exe(&exe, explicit_config, config_path, config, state_dir).await
+}
+
+pub async fn install_autostart_with_exe(
+    exe: &Path,
     explicit_config: Option<&Path>,
     config_path: &Path,
     config: &Config,
@@ -152,15 +240,13 @@ pub async fn install_autostart(
     // Stop any previously running managed process so the newly installed unit owns the port.
     let _ = service::stop_service(config_path, config, state_dir).await;
 
-    let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
-
     #[cfg(target_os = "macos")]
     {
         let plist_path = launchd_plist_path().context("resolve ~/Library/LaunchAgents path")?;
         if let Some(parent) = plist_path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        let xml = render_launchd_plist(&exe, explicit_config, state_dir);
+        let xml = render_launchd_plist(exe, explicit_config, state_dir);
         std::fs::write(&plist_path, xml).with_context(|| format!("write {}", plist_path.display()))?;
 
         let domain = launchd_domain();
@@ -193,7 +279,7 @@ pub async fn install_autostart(
         if let Some(parent) = unit_path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        let unit = render_systemd_unit(&exe, explicit_config, state_dir);
+        let unit = render_systemd_unit(exe, explicit_config, state_dir);
         std::fs::write(&unit_path, unit).with_context(|| format!("write {}", unit_path.display()))?;
 
         let reload = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).output();
@@ -213,7 +299,7 @@ pub async fn install_autostart(
         }
 
         // Fall back to detached background process when systemd --user is not active.
-        let mut status = service::start_service(explicit_config, config_path, config, state_dir).await?;
+        let mut status = service::start_service_with_exe(exe, explicit_config, config_path, config, state_dir).await?;
         if let Some(obj) = status.as_object_mut() {
             obj.insert("autostart".into(), json!("detached"));
             obj.insert("service_file".into(), json!(unit_path.display().to_string()));
@@ -223,8 +309,7 @@ pub async fn install_autostart(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = exe;
-        let mut status = service::start_service(explicit_config, config_path, config, state_dir).await?;
+        let mut status = service::start_service_with_exe(exe, explicit_config, config_path, config, state_dir).await?;
         if let Some(obj) = status.as_object_mut() {
             obj.insert("autostart".into(), json!("detached"));
         }

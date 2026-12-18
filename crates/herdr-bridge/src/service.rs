@@ -190,11 +190,21 @@ pub async fn start_service(
     config: &Config,
     state_dir: &Path,
 ) -> Result<Value> {
+    let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
+    start_service_with_exe(&exe, explicit_config, config_path, config, state_dir).await
+}
+
+pub async fn start_service_with_exe(
+    exe: &Path,
+    explicit_config: Option<&Path>,
+    config_path: &Path,
+    config: &Config,
+    state_dir: &Path,
+) -> Result<Value> {
     if health(config).await.is_some() {
         return Ok(status_json(config_path, config, state_dir).await);
     }
-    let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
-    let mut child = spawn_detached(&exe, explicit_config, state_dir)?;
+    let mut child = spawn_detached(exe, explicit_config, state_dir)?;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if health(config).await.is_some() {
