@@ -1939,11 +1939,109 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
 
 .composer {
   flex: none;
+  padding: 5px calc(10px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(10px + var(--safe-left));
+  background: var(--term-bg);
+}
+
+.composer-row {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 5px calc(10px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(10px + var(--safe-left));
-  background: var(--term-bg);
+}
+
+.composer-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.composer-attachment {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 8px 8px 10px;
+  border-radius: 14px;
+  border: 1px solid var(--border-soft);
+  background: var(--composer-bg);
+}
+
+.composer-attachment-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.composer-attachment-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 1px;
+}
+
+.composer-attachment-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-attachment-path {
+  font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.composer-attachment-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.composer-attachment-action {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.composer-attachment-action:hover,
+.composer-attachment-action:active {
+  background: var(--panel-2);
+  color: var(--text);
 }
 
 @media (pointer: coarse) {
@@ -1954,7 +2052,7 @@ html[data-vt="off"] .terminal-layer .terminal-screen {
 }
 
 .composer textarea {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   min-height: 42px;
   max-height: 132px;

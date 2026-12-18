@@ -93,6 +93,8 @@ scripts/install.sh
 cd worker && npm install && npm run deploy
 ```
 
+推送 `v*` tag 时，`release` workflow 也会自动部署 Worker。请在仓库 Secrets 中添加 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`（token 需要 Workers Scripts: Edit 权限）。
+
 让桥接程序指向它：
 
 ```sh

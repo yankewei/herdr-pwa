@@ -93,6 +93,8 @@ Deploy your own private relay (Static Assets + Durable Objects with WebSocket Hi
 cd worker && npm install && npm run deploy
 ```
 
+Pushing a `v*` tag also deploys the Worker automatically from the `release` workflow. Add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to the repository secrets (the token needs Workers Scripts: Edit permission).
+
 Point the bridge at it:
 
 ```sh

@@ -33,6 +33,7 @@ import {
 } from "./terminal/protocol";
 import TerminalHeader from "./terminal/TerminalHeader";
 import TerminalInputBar from "./terminal/TerminalInputBar";
+import { composeTerminalMessage, type ComposerAttachment } from "./terminal/composer";
 import TerminalReadView from "./terminal/TerminalReadView";
 import TerminalSearchBar from "./terminal/TerminalSearchBar";
 import { attachTerminalTouchHandlers } from "./terminal/touchHandlers";
@@ -92,6 +93,7 @@ export default function TerminalView({
   const [connState, setConnState] = useState<ConnState>("connecting");
   const [overlay, setOverlay] = useState<OverlayState | null>(null);
   const [composer, setComposer] = useState("");
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [observeOnly, setObserveOnly] = useState<boolean>(getSavedObserveOnlyPref);
@@ -580,11 +582,9 @@ export default function TerminalView({
       setFlash(null);
       try {
         const res = await putTerminalFile(terminal.address, file);
-        setComposer((prev) => {
-          const prefix = prev && !/\s$/.test(prev) ? `${prev} ` : prev;
-          return `${prefix}${res.path} `;
-        });
-        setFlash({ tone: "info", text: `Attached ${file.name || "file"} · tap Send to share with agent` });
+        const name = file.name?.trim() || res.path.split(/[\\/]/).pop() || "file";
+        setAttachments((prev) => [...prev, { path: res.path, name }]);
+        setFlash({ tone: "info", text: `Attached ${name} · tap Send to share with agent` });
         window.setTimeout(() => composerInputRef.current?.focus(), 40);
       } catch (err) {
         setFlash({ tone: "error", text: describeError(err) });
@@ -594,6 +594,10 @@ export default function TerminalView({
     },
     [isLive, uploading, terminal.address],
   );
+
+  const removeAttachment = useCallback((path: string) => {
+    setAttachments((prev) => prev.filter((attachment) => attachment.path !== path));
+  }, []);
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -611,8 +615,9 @@ export default function TerminalView({
 
   const sendText = async (event: React.FormEvent) => {
     event.preventDefault();
-    const text = composer;
-    if (!text.trim() || sending || observeOnly) return;
+    const body = composer.trim();
+    if ((!body && attachments.length === 0) || sending || observeOnly) return;
+    const text = composeTerminalMessage(composer, attachments);
     haptic(6);
     dismissKeyboard();
     setSending(true);
@@ -620,6 +625,7 @@ export default function TerminalView({
     try {
       await rpc("terminal.send", { terminal: terminal.address, text });
       setComposer("");
+      setAttachments([]);
     } catch (err) {
       setFlash({ tone: "error", text: describeError(err) });
     } finally {
@@ -800,6 +806,7 @@ export default function TerminalView({
             wakeLockActive={wakeLockActive}
             keyboardOpen={keyboardOpen}
             composer={composer}
+            attachments={attachments}
             sending={sending}
             uploading={uploading}
             composerInputRef={composerInputRef}
@@ -811,6 +818,7 @@ export default function TerminalView({
             onComposerChange={setComposer}
             onComposerPaste={handleComposerPaste}
             onFileChange={handleFileChange}
+            onRemoveAttachment={removeAttachment}
             onSubmitText={(e) => void sendText(e)}
             onTouchStart={onBottomTouchStart}
             onTouchMove={onBottomTouchMove}
