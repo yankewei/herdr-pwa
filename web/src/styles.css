@@ -893,6 +893,16 @@ code {
   transform: scale(0.88);
 }
 
+.group-close-btn {
+  margin-left: 6px;
+  color: var(--danger-text);
+}
+
+.group-close-btn:active {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+}
+
 .project-avatar {
   width: 30px;
   height: 30px;

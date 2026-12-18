@@ -2,6 +2,7 @@
 //! tracking, and the persistent `herdr-core` event watcher that dispatches
 //! notifications to subscribed devices.
 
+use crate::app;
 use crate::config::Config;
 use crate::core;
 use crate::state::{self, PushPrefs, PushSubscription, VapidKeys};
@@ -536,6 +537,14 @@ struct TerminalState {
     exit_code: Option<i64>,
     signal: Option<String>,
     reason: Option<String>,
+    is_app_pane: bool,
+}
+
+fn labels_have_app_pane(labels: Option<&Value>) -> bool {
+    labels.and_then(Value::as_object).is_some_and(|map| {
+        map.get("herdr.space").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || map.get("herdr.tab").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+    })
 }
 
 impl TerminalState {
@@ -552,6 +561,7 @@ impl TerminalState {
             exit_code: v.get("exit_code").and_then(Value::as_i64),
             signal: str_field(v, "signal"),
             reason: str_field(v, "reason"),
+            is_app_pane: labels_have_app_pane(v.get("labels")),
         };
         if t.state.is_empty() {
             t.state = "live".into();
@@ -629,6 +639,14 @@ impl EventTracker {
             .count() as u32
     }
 
+    fn finished_app_panes(&self) -> Vec<String> {
+        self.terminals.values().filter(|t| t.state == "finished" && t.is_app_pane).map(|t| t.address.clone()).collect()
+    }
+
+    fn is_finished_app_pane(&self, address: &str) -> bool {
+        self.terminals.get(address).is_some_and(|t| t.state == "finished" && t.is_app_pane)
+    }
+
     fn apply_event(&mut self, params: &Value, now: Instant) -> Option<(PushEventKind, PushNotification)> {
         let ev_type = params.get("type").and_then(Value::as_str)?;
         let data = params.get("data").unwrap_or(&Value::Null);
@@ -649,10 +667,16 @@ impl EventTracker {
             self.terminals.remove(address);
             return None;
         }
-        if ev_type == "labels"
-            && let Some(rec) = data.get("record").and_then(TerminalState::from_record)
-        {
-            self.terminals.insert(rec.address.clone(), rec);
+        if ev_type == "labels" {
+            if let Some(rec) = data.get("record").and_then(TerminalState::from_record) {
+                self.terminals.insert(rec.address.clone(), rec);
+            } else if let Some(current) = self.terminals.get_mut(address) {
+                if let Some(labels) = data.get("labels") {
+                    current.is_app_pane = labels_have_app_pane(Some(labels));
+                } else if data.get("record").is_some() {
+                    current.is_app_pane = labels_have_app_pane(data.get("record").and_then(|r| r.get("labels")));
+                }
+            }
             return None;
         }
 
@@ -818,13 +842,21 @@ fn build_finished_notification(terminal: &TerminalState) -> PushNotification {
         ("Finished".into(), terminal.reason.clone().unwrap_or_else(|| "Process finished.".into()))
     };
 
+    // Herdr app panes are auto-removed after exit, so their finished notification must
+    // open the list instead of a terminal deep link that will already be gone.
+    let (terminal_ref, url) = if terminal.is_app_pane {
+        (None, "/".to_string())
+    } else {
+        (Some(terminal.address.clone()), format!("/terminal/{}", url_encode_component(&terminal.address)))
+    };
+
     PushNotification {
         title: format!("{name} · {suffix}"),
         body,
-        terminal: Some(terminal.address.clone()),
+        terminal: terminal_ref,
         kind: PushEventKind::Finished.as_str(),
         tag: format!("herdr:{}", terminal.address),
-        url: format!("/terminal/{}", url_encode_component(&terminal.address)),
+        url,
         badge: None,
     }
 }
@@ -841,6 +873,15 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
+fn cleanup_finished_panes(config: &Config, tracker: &EventTracker) {
+    for address in tracker.finished_app_panes() {
+        let config = config.clone();
+        tokio::spawn(async move {
+            app::cleanup_exited_pane(&config, &address).await;
+        });
+    }
+}
+
 /// Long-running background task that keeps an `events.subscribe` stream open
 /// to `herdr-core` and triggers Web Push notifications on terminal transitions.
 pub async fn run_watcher(push: PushService) {
@@ -852,6 +893,7 @@ pub async fn run_watcher(push: PushService) {
             Ok((initial, mut reader)) => {
                 backoff = Duration::from_secs(1);
                 tracker.reset_snapshot(initial.get("terminals"));
+                cleanup_finished_panes(&push.config, &tracker);
 
                 loop {
                     let mut line = String::new();
@@ -868,15 +910,31 @@ pub async fn run_watcher(push: PushService) {
                             match msg.get("method").and_then(Value::as_str) {
                                 Some("missed") => {
                                     tracker.reset_snapshot(msg.get("params").and_then(|p| p.get("terminals")));
+                                    cleanup_finished_panes(&push.config, &tracker);
                                 }
                                 Some("event") => {
-                                    if let Some(params) = msg.get("params")
-                                        && let Some((kind, notification)) = tracker.apply_event(params, Instant::now())
-                                    {
-                                        let push_clone = push.clone();
-                                        tokio::spawn(async move {
-                                            push_clone.dispatch_event(kind, notification).await;
-                                        });
+                                    if let Some(params) = msg.get("params") {
+                                        if let Some((kind, notification)) = tracker.apply_event(params, Instant::now())
+                                        {
+                                            let push_clone = push.clone();
+                                            tokio::spawn(async move {
+                                                push_clone.dispatch_event(kind, notification).await;
+                                            });
+                                        }
+                                        if params.get("type").and_then(Value::as_str) == Some("finished")
+                                            && let Some(address) = params
+                                                .get("data")
+                                                .and_then(|d| d.get("address"))
+                                                .and_then(Value::as_str)
+                                                .or_else(|| params.get("terminal").and_then(Value::as_str))
+                                            && tracker.is_finished_app_pane(address)
+                                        {
+                                            let config = push.config.clone();
+                                            let address = address.to_string();
+                                            tokio::spawn(async move {
+                                                app::cleanup_exited_pane(&config, &address).await;
+                                            });
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -985,6 +1043,43 @@ mod tests {
     }
 
     #[test]
+    fn tracker_tracks_finished_app_panes_for_cleanup() {
+        let mut tracker = EventTracker::default();
+        tracker.reset_snapshot(Some(&json!([
+            {
+                "address": "t-pane-finished",
+                "state": "finished",
+                "labels": { "herdr.space": "s1", "herdr.tab": "tab1" }
+            },
+            {
+                "address": "t-pane-live",
+                "state": "live",
+                "labels": { "herdr.space": "s1", "herdr.tab": "tab1" }
+            },
+            {
+                "address": "t-headless-finished",
+                "state": "finished",
+                "labels": { "project": "demo" }
+            }
+        ])));
+
+        assert_eq!(tracker.finished_app_panes(), vec!["t-pane-finished".to_string()]);
+        assert!(tracker.is_finished_app_pane("t-pane-finished"));
+        assert!(!tracker.is_finished_app_pane("t-headless-finished"));
+
+        // A live pane becomes a cleanup target once it exits.
+        let finished = json!({
+            "type": "finished",
+            "terminal": "t-pane-live",
+            "data": { "address": "t-pane-live", "reason": "exited", "exit_code": 0 }
+        });
+        tracker.apply_event(&finished, Instant::now());
+        let mut finished_panes = tracker.finished_app_panes();
+        finished_panes.sort();
+        assert_eq!(finished_panes, vec!["t-pane-finished".to_string(), "t-pane-live".to_string()]);
+    }
+
+    #[test]
     fn event_tracker_triggers_only_on_transitions_and_deduplicates() {
         let mut tracker = EventTracker::default();
         let now = Instant::now();
@@ -1058,7 +1153,36 @@ mod tests {
             .unwrap();
         assert_eq!(kind, PushEventKind::Finished);
         assert_eq!(notif.title, "claude-code · Exit 1");
+        assert_eq!(notif.terminal.as_deref(), Some("t1"));
+        assert_eq!(notif.url, "/terminal/t1");
         assert_eq!(notif.badge, Some(0));
+    }
+
+    #[test]
+    fn finished_app_pane_notification_opens_list_instead_of_auto_removed_terminal() {
+        let mut tracker = EventTracker::default();
+        tracker.reset_snapshot(Some(&json!([
+            {
+                "address": "t-pane",
+                "state": "live",
+                "labels": { "herdr.space": "s1", "herdr.tab": "tab1" }
+            }
+        ])));
+
+        let (kind, notif) = tracker
+            .apply_event(
+                &json!({
+                    "type": "finished",
+                    "terminal": "t-pane",
+                    "data": { "address": "t-pane", "reason": "exited", "exit_code": 0 }
+                }),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(kind, PushEventKind::Finished);
+        assert!(notif.terminal.is_none());
+        assert_eq!(notif.url, "/");
+        assert!(tracker.is_finished_app_pane("t-pane"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! (`$HERDR_APP_HOME/herdr-app.sock`), enabling space and pane management
 //! from the phone PWA while keeping the desktop window in sync.
 
+use crate::config::Config;
 use crate::core::ApiError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -366,6 +367,89 @@ async fn pane_close_at(path: &Path, req: PaneCloseRequest) -> Result<Value, ApiE
         }
         Err(err) => Err(err),
     }
+}
+
+/// Close the Herdr pane backed by `terminal` (if it still exists, closing its
+/// space when it was the last pane) and remove the finished core terminal record.
+pub async fn cleanup_exited_pane(config: &Config, terminal: &str) {
+    let terminal = terminal.trim();
+    if terminal.is_empty() {
+        return;
+    }
+    if !terminal_is_finished(config, terminal).await {
+        return;
+    }
+    let Some(path) = app_socket_path() else {
+        eprintln!("herdr-bridge: leaving exited terminal {terminal} for retry: cannot locate Herdr app home");
+        return;
+    };
+    let pane = match find_pane_by_terminal_at(&path, terminal).await {
+        Ok(pane) => pane,
+        Err(err) => {
+            eprintln!("herdr-bridge: leaving exited terminal {terminal} for retry: {err}");
+            return;
+        }
+    };
+    if let Some((pane, space)) = pane {
+        // The terminal may have been restarted/reattached while the app listing was in flight.
+        if !terminal_is_finished(config, terminal).await {
+            return;
+        }
+        let req = PaneCloseRequest { pane, space: Some(space), allow_close_space: true };
+        if let Err(err) = pane_close_at(&path, req).await {
+            eprintln!("herdr-bridge: failed to close exited pane for {terminal}: {err}");
+            return;
+        }
+    }
+    if !terminal_is_finished(config, terminal).await {
+        return;
+    }
+    if let Err(err) = crate::core::call(config, "terminal.rm", json!({ "terminal": terminal })).await
+        && err.kind != "not_found"
+    {
+        eprintln!("herdr-bridge: failed to remove exited terminal {terminal}: {err}");
+    }
+}
+
+async fn terminal_is_finished(config: &Config, terminal: &str) -> bool {
+    match crate::core::call(config, "terminal.get", json!({ "terminal": terminal })).await {
+        Ok(record) => record.get("state").and_then(Value::as_str) == Some("finished"),
+        Err(err) => {
+            if err.kind != "not_found" {
+                eprintln!("herdr-bridge: cannot verify state of exited terminal {terminal}: {err}");
+            }
+            false
+        }
+    }
+}
+
+async fn find_pane_by_terminal_at(path: &Path, terminal: &str) -> Result<Option<(String, String)>, ApiError> {
+    let ls = send_control_at(path, &json!({ "ls": true }), SHORT_TIMEOUT).await?;
+    let spaces = ls
+        .get("spaces")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::internal("Herdr app ls reply is missing the spaces list"))?;
+    for space in spaces {
+        let Some(sid) = space.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tabs) = space.get("tabs").and_then(Value::as_array) else {
+            continue;
+        };
+        for tab in tabs {
+            let Some(terms) = tab.get("terminals").and_then(Value::as_array) else {
+                continue;
+            };
+            for term in terms {
+                if term.get("terminal").and_then(Value::as_str) == Some(terminal)
+                    && let Some(pane) = term.get("pane").and_then(Value::as_str)
+                {
+                    return Ok(Some((pane.to_string(), sid.to_string())));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn find_space_of_pane_at(path: &Path, pane_id: &str) -> Option<String> {
