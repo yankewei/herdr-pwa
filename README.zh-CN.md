@@ -192,6 +192,16 @@ herdr-bridge update --check            # 仅检查是否有新版本
 - 任何持有已配对 token 的设备都能以你的用户权限运行命令和读取文件。只配对信任的设备。如需额外登录门禁，可在公网域名前加 Cloudflare Access。
 - 桥接程序和 PWA 不收集任何遥测。
 
+### 威胁模型与信任边界
+
+- **已配对设备按设计就拥有很高权限。** 它的 token 能以你的用户权限运行命令、向终端发送按键和文件、开关 space/pane。请像对待 SSH 密钥一样对待 token，不再使用的设备及时吊销。
+- **Relay 信任：** 托管 Cloudflare Worker 会终止 TLS，并把请求头（包括 `hp_token` cookie 或 `Authorization`）和请求体（终端输入输出、`terminal.put` 上传）转发给本地桥接程序。Cloudflare 与 relay 运营方可以看到这些明文流量。Web Push 载荷对各设备密钥端到端加密。处理敏感终端时请自建 Worker、使用自有域名的 Cloudflare 命名隧道，或只走本机回环。
+- **Relay 密钥：** `0600` 状态文件中的 `relay_secret` 用于派生 bridge ID。持有它的人可以打开上游 relay 连接、替换桥接连接并收到已配对设备转发过来的请求。若状态文件或机器可能已泄露，运行 `herdr-bridge rotate-secret`（之后经 relay 配对的设备需重新配对）。
+- **局域网模式是明文：** 默认 `127.0.0.1:8787` 只接受本机连接。若设置 `listen = "0.0.0.0:8787"`，Wi-Fi 上的 HTTP/WebSocket 流量（cookie、配对码、终端内容）均未加密，且同网络任意设备都能访问 `/api/health` 和 `/api/pair`。请只在可信网络中开启。
+- **配对：** 8 位配对码仅在申请配对后有效，单次使用、5 分钟过期、错误 5 次失效并有限流。二维码链接会在查询串中携带配对码；PWA 在配对完成后会将其从 URL 中移除。
+- **状态与更新：** 状态保存在 `0700` 目录与 `0600` 文件中（加载时自动收紧权限）。自动更新经 HTTPS 从 GitHub Releases 下载，并要求 `checksums.txt` 中存在匹配条目；目前还没有独立的代码签名，GitHub Release 的完整性属于信任基础的一部分。
+- **出站连接：** 桥接程序只会连接 `herdr-core` socket、`herdr-app` 控制 socket、配置的 relay、已配对设备提交的推送服务端点，以及用于更新的 GitHub Releases。
+
 ### 开发
 
 ```sh

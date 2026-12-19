@@ -194,6 +194,16 @@ The bridge opens one core connection per RPC, one plain connection per event sub
 - Anyone with a paired token can run commands and read files with your user permissions. Pair only devices you trust. Put Cloudflare Access in front of a public hostname for an extra login gate.
 - The bridge and PWA collect no telemetry.
 
+### Threat model and trust boundaries
+
+- **A paired device is powerful by design.** Its token can run commands, send keys and files to terminals, and open/close spaces and panes with your user privileges. Treat tokens like SSH keys and revoke devices you no longer use.
+- **Relay trust:** the hosted Cloudflare Worker terminates TLS and forwards headers (including the `hp_token` cookie or `Authorization` header) and bodies (terminal I/O, `terminal.put` uploads) to the local bridge. Cloudflare and the relay operator can see that traffic in plaintext. Web Push payloads are end-to-end encrypted to each device's keys. For sensitive terminals, self-host the Worker, use a Cloudflare named tunnel with your own domain, or stay on loopback.
+- **Relay secret:** `relay_secret` in the `0600` state file derives the bridge ID. Anyone holding it can open the upstream relay socket, replace the bridge connection, and receive forwarded requests from paired devices. Run `herdr-bridge rotate-secret` if the state file or machine may be compromised (relay-paired devices must pair again afterwards).
+- **LAN mode is plaintext:** the default `127.0.0.1:8787` only accepts local connections. If you set `listen = "0.0.0.0:8787"`, HTTP and WebSocket traffic on Wi-Fi (cookies, pairing codes, terminal content) is unencrypted, and any device on that network can reach `/api/health` and `/api/pair`. Only enable it on networks you trust.
+- **Pairing:** the 8-character code is shown only when a pairing is pending, single-use, expires after 5 minutes, invalidates after 5 wrong attempts, and is rate-limited. The QR link carries the code in its query string; the PWA removes it from the URL after pairing.
+- **State and updates:** state lives in a `0700` directory with a `0600` file (tightened on load). Auto-updates download from GitHub Releases over HTTPS and require a matching `checksums.txt` entry; there is no separate code signature yet, so GitHub release integrity is part of the trust base.
+- **Outbound connections:** the bridge talks only to the `herdr-core` socket, the `herdr-app` control socket, the configured relay, push service endpoints submitted by paired devices, and GitHub Releases for updates.
+
 ### Development
 
 ```sh

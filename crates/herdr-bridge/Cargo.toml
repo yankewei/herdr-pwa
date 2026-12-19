@@ -18,7 +18,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 futures-util = "0.3"
 hkdf = "0.12"
-p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

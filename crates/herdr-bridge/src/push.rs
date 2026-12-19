@@ -15,7 +15,7 @@ use futures_util::future::join_all;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use rand::RngCore;
 use serde::Serialize;
@@ -453,7 +453,7 @@ pub fn build_vapid_header(vapid: &VapidKeys, audience: &str, subject: &str, exp:
 pub fn encrypt_aes128gcm(plaintext: &[u8], ua_p256dh_b64: &str, auth_b64: &str) -> Result<Vec<u8>> {
     let ua_pub_bytes = state::decode_b64url(ua_p256dh_b64).context("decode p256dh")?;
     let auth_bytes = state::decode_b64url(auth_b64).context("decode auth")?;
-    let as_secret = SecretKey::random(&mut rand::thread_rng());
+    let as_secret = state::random_p256_secret();
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     encrypt_aes128gcm_with_keys(plaintext, &ua_pub_bytes, &auth_bytes, &as_secret, &salt, RECORD_SIZE)
@@ -478,7 +478,7 @@ fn encrypt_aes128gcm_with_keys(
     }
 
     let ua_public = PublicKey::from_sec1_bytes(ua_pub_bytes).map_err(|_| anyhow!("invalid ua P-256 point"))?;
-    let as_public_point = as_secret.public_key().to_encoded_point(false);
+    let as_public_point = as_secret.public_key().to_sec1_point(false);
     let as_pub_bytes = as_public_point.as_bytes();
 
     // 1. ECDH shared secret
@@ -1043,8 +1043,8 @@ mod tests {
 
     #[test]
     fn vapid_jwt_verifies_with_es256_public_key() {
-        let secret = SecretKey::random(&mut rand::thread_rng());
-        let pub_bytes = secret.public_key().to_encoded_point(false);
+        let secret = state::random_p256_secret();
+        let pub_bytes = secret.public_key().to_sec1_point(false);
         let vapid = VapidKeys {
             private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()),
             public_key: URL_SAFE_NO_PAD.encode(pub_bytes.as_bytes()),

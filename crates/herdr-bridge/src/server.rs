@@ -1142,10 +1142,10 @@ mod tests {
         assert!(push_status_val["public_key"].as_str().is_some_and(|s| s.len() > 80));
 
         use base64::Engine;
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        let ua = p256::SecretKey::random(&mut rand::thread_rng());
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let ua = state::random_p256_secret();
         let p256dh =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([3u8; 16]);
         let sub_body = json!({
             "endpoint": "https://web.push.apple.com/mock-endpoint",

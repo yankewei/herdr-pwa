@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -510,9 +510,20 @@ pub fn revoke_all(dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+/// Generate a random P-256 secret key using the crate's thread-local CSPRNG.
+pub fn random_p256_secret() -> p256::SecretKey {
+    loop {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill(&mut bytes);
+        if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
+            return secret;
+        }
+    }
+}
+
 fn generate_vapid_keys() -> VapidKeys {
-    let secret = p256::SecretKey::random(&mut rand::thread_rng());
-    let public_point = secret.public_key().to_encoded_point(false);
+    let secret = random_p256_secret();
+    let public_point = secret.public_key().to_sec1_point(false);
     VapidKeys {
         private_key: URL_SAFE_NO_PAD.encode(secret.to_bytes()),
         public_key: URL_SAFE_NO_PAD.encode(public_point.as_bytes()),
@@ -808,8 +819,8 @@ mod tests {
             PushPrefs { blocked: true, done: true, error: true, finished: false, include_body: false }
         );
 
-        let ua = p256::SecretKey::random(&mut rand::thread_rng());
-        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let ua = random_p256_secret();
+        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth = URL_SAFE_NO_PAD.encode([7u8; 16]);
         let sub = PushSubscription {
             endpoint: "https://web.push.apple.com/test-sub-1".into(),
@@ -881,8 +892,8 @@ mod tests {
 
     #[test]
     fn push_subscription_endpoint_must_be_public_https_host() {
-        let ua = p256::SecretKey::random(&mut rand::thread_rng());
-        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let ua = random_p256_secret();
+        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth = URL_SAFE_NO_PAD.encode([9u8; 16]);
         let sub = |endpoint: &str| PushSubscription {
             endpoint: endpoint.into(),
