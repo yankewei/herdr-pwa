@@ -87,6 +87,17 @@ describe("worker protocol utilities", () => {
     assert.equal(isValidCloseCode(5000), false);
   });
 
+  it("installer fails closed when checksums or a hash tool are unavailable", () => {
+    const script = renderInstallScript("https://relay.example.com", "alice/herdr-pwa");
+    // No silenced download and no "skip verification" branch.
+    assert.ok(!script.includes("2>/dev/null"));
+    assert.ok(!script.includes('if [ -n "$ACTUAL" ]'));
+    assert.ok(script.includes('Failed to download ${BASE_URL}/checksums.txt; refusing to install'));
+    assert.ok(script.includes('checksums.txt does not contain ${ARCHIVE}; refusing to install'));
+    assert.ok(script.includes('Neither sha256sum nor shasum is available'));
+    assert.ok(script.includes('if [ "$ACTUAL" != "$EXPECTED" ]'));
+  });
+
   it("renders install.sh bound to origin and sanitizes unsafe characters", () => {
     const script = renderInstallScript("https://relay.example.com", "alice/herdr-pwa");
     assert.ok(script.startsWith("#!/bin/sh\n"));

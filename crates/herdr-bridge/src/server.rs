@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,6 +32,7 @@ const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const PAIR_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_RATE_LIMIT: usize = 15;
 const MAX_RPC_BODY_BYTES: usize = 12 * 1024 * 1024;
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist/"]
@@ -109,7 +110,70 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(events_ws))
         .route("/api/attach", get(attach_ws))
         .fallback(static_asset)
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("content-security-policy", HeaderValue::from_static(CONTENT_SECURITY_POLICY));
+    response
+}
+
+fn split_host_port(authority: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (host, port);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (authority, None),
+        },
+        None => (authority, None),
+    }
+}
+
+fn normalized_host(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Browser WebSocket handshakes always carry `Origin`; require it to match the
+/// request `Host`. Requests without `Origin` (the relay tunnel and other
+/// non-browser clients) pass through and are still gated by token auth.
+fn ws_origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    let Some(origin_host) = url.host_str() else {
+        return false;
+    };
+    let origin_port = url.port_or_known_default();
+    let Some(host_header) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let (host, port) = split_host_port(host_header.trim());
+    if !normalized_host(host).eq_ignore_ascii_case(normalized_host(origin_host)) {
+        return false;
+    }
+    // When Host omits a port, fall back to the origin's scheme default port.
+    port.or(origin_port) == origin_port
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
@@ -523,6 +587,12 @@ async fn device_still_valid(state_dir: &Arc<PathBuf>, device_id: &str, last_mtim
 }
 
 async fn events_ws(State(st): State<AppState>, headers: HeaderMap, ws: WebSocketUpgrade) -> Result<Response, Response> {
+    if !ws_origin_allowed(&headers) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            ApiError::new("forbidden", "cross-origin WebSocket requests are not allowed", ""),
+        ));
+    }
     let device = authenticate(&st, &headers).await?;
     Ok(ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         let _guard = ConnectionGuard::new(st.connections.clone());
@@ -645,6 +715,12 @@ async fn attach_ws(
     Query(query): Query<AttachQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Response> {
+    if !ws_origin_allowed(&headers) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            ApiError::new("forbidden", "cross-origin WebSocket requests are not allowed", ""),
+        ));
+    }
     let device = authenticate(&st, &headers).await?;
     Ok(ws.max_message_size(core::MAX_PAYLOAD + 1).on_upgrade(move |socket| async move {
         let _guard = ConnectionGuard::new(st.connections.clone());
@@ -953,6 +1029,32 @@ mod tests {
         (status, head.to_string(), body.to_string())
     }
 
+    #[test]
+    fn ws_origin_must_match_host_when_present() {
+        let mut lan = HeaderMap::new();
+        assert!(ws_origin_allowed(&lan), "no Origin (relay / non-browser client) is allowed");
+        lan.insert(HOST, HeaderValue::from_static("192.168.1.10:8787"));
+        lan.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.10:8787"));
+        assert!(ws_origin_allowed(&lan));
+        lan.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!ws_origin_allowed(&lan));
+        lan.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.10:9999"));
+        assert!(!ws_origin_allowed(&lan));
+        lan.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(!ws_origin_allowed(&lan));
+
+        // HTTPS tunnel with the default port: Host omits :443.
+        let mut tunnel = HeaderMap::new();
+        tunnel.insert(HOST, HeaderValue::from_static("herdr.example.com"));
+        tunnel.insert(ORIGIN, HeaderValue::from_static("https://herdr.example.com"));
+        assert!(ws_origin_allowed(&tunnel));
+
+        let mut v6 = HeaderMap::new();
+        v6.insert(HOST, HeaderValue::from_static("[::1]:8787"));
+        v6.insert(ORIGIN, HeaderValue::from_static("http://[::1]:8787"));
+        assert!(ws_origin_allowed(&v6));
+    }
+
     #[tokio::test]
     async fn pair_cookie_secure_flag_matches_origin_and_rpc_enforces_allowlist() {
         let cfg = Config { public_url: "https://herdr.example.com".into(), ..Config::default() };
@@ -1015,6 +1117,16 @@ mod tests {
         let (status, _, _) =
             http_request(addr, "GET /api/nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
         assert_eq!(status, 404);
+
+        // Static responses carry hardening headers.
+        let (status, head, _) =
+            http_request(addr, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 200);
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("referrer-policy: no-referrer"));
+        assert!(lower.contains("x-frame-options: deny"));
+        assert!(lower.contains("content-security-policy:") && lower.contains("frame-ancestors 'none'"));
 
         // Push status, subscribe, prefs, and unsubscribe work for authenticated device.
         let req = format!(

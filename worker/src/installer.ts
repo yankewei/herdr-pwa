@@ -59,21 +59,30 @@ if ! curl -fsSL "\${BASE_URL}/\${ARCHIVE}" -o "\${TMP_DIR}/\${ARCHIVE}"; then
   exit 1
 fi
 
-if curl -fsSL "\${BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt" 2>/dev/null; then
-  EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f { print $1 }' "\${TMP_DIR}/checksums.txt" | head -n 1)"
-  if [ -n "$EXPECTED" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "\${TMP_DIR}/\${ARCHIVE}" | awk '{ print $1 }')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL="$(shasum -a 256 "\${TMP_DIR}/\${ARCHIVE}" | awk '{ print $1 }')"
-    else
-      ACTUAL=""
-    fi
-    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
-      echo "Checksum mismatch for \${ARCHIVE} (expected \${EXPECTED}, got \${ACTUAL})" >&2
-      exit 1
-    fi
-  fi
+echo "Downloading checksums..."
+if ! curl -fsSL "\${BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"; then
+  echo "Failed to download \${BASE_URL}/checksums.txt; refusing to install without checksum verification" >&2
+  exit 1
+fi
+
+EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f { print $1 }' "\${TMP_DIR}/checksums.txt" | head -n 1)"
+if [ -z "$EXPECTED" ]; then
+  echo "checksums.txt does not contain \${ARCHIVE}; refusing to install" >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "\${TMP_DIR}/\${ARCHIVE}" | awk '{ print $1 }')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "\${TMP_DIR}/\${ARCHIVE}" | awk '{ print $1 }')"
+else
+  echo "Neither sha256sum nor shasum is available; cannot verify \${ARCHIVE}" >&2
+  exit 1
+fi
+
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "Checksum mismatch for \${ARCHIVE} (expected \${EXPECTED}, got \${ACTUAL})" >&2
+  exit 1
 fi
 
 tar -xzf "\${TMP_DIR}/\${ARCHIVE}" -C "\${TMP_DIR}"

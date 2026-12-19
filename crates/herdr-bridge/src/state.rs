@@ -193,11 +193,24 @@ pub fn state_file(dir: &Path) -> std::path::PathBuf {
     dir.join("state.json")
 }
 
+#[cfg(unix)]
+fn tighten_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.permissions().mode() & 0o777 != mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("chmod {mode:o} {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn ensure_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // Tighten pre-existing directories that were not created by us.
+        tighten_mode(dir, 0o700)?;
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(dir)?;
@@ -207,7 +220,12 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 fn load_unlocked(dir: &Path) -> Result<Persisted> {
     let path = state_file(dir);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display())),
+        Ok(bytes) => {
+            // The state file holds device tokens, VAPID keys, and relay secret.
+            #[cfg(unix)]
+            tighten_mode(&path, 0o600)?;
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Persisted::default()),
         Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
     }
@@ -460,8 +478,33 @@ pub fn decode_b64url(input: &str) -> Result<Vec<u8>> {
 /// Validate a browser PushSubscription payload before persisting it.
 pub fn validate_push_subscription(sub: &PushSubscription) -> Result<()> {
     let endpoint = sub.endpoint.trim();
-    if endpoint.len() > 2048 || !endpoint.starts_with("https://") {
+    if endpoint.len() > 2048 {
+        bail!("push endpoint URL is too long");
+    }
+    let url =
+        reqwest::Url::parse(endpoint).map_err(|_| anyhow::anyhow!("push endpoint must be a valid https:// URL"))?;
+    if url.scheme() != "https" {
         bail!("push endpoint must be a valid https:// URL");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("push endpoint must not include credentials");
+    }
+    let Some(raw_host) = url.host_str() else {
+        bail!("push endpoint missing host");
+    };
+    let ip_candidate = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+        bail!("push endpoint must not be an IP address");
+    }
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || !host.contains('.')
+    {
+        bail!("push endpoint must use a public push service host");
     }
     let p256dh = decode_b64url(&sub.p256dh).context("invalid p256dh key")?;
     if p256dh.len() != 65 || p256dh[0] != 0x04 {
@@ -744,5 +787,60 @@ mod tests {
         assert_eq!(hash_pairing_code("ABCD-1234").len(), 64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_and_file_permissions_are_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let pairing = current_or_new_pairing(&dir, true, 10).unwrap();
+        pair_device(&dir, &pairing.code, None, 10).unwrap().unwrap();
+        let file = state_file(&dir);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o644);
+
+        load(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_subscription_endpoint_must_be_public_https_host() {
+        let ua = p256::SecretKey::random(&mut rand::thread_rng());
+        let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let auth = URL_SAFE_NO_PAD.encode([9u8; 16]);
+        let sub = |endpoint: &str| PushSubscription {
+            endpoint: endpoint.into(),
+            p256dh: p256dh.clone(),
+            auth: auth.clone(),
+            created_ms: 0,
+        };
+
+        for ok in [
+            "https://web.push.apple.com/abc",
+            "https://fcm.googleapis.com/fcm/send/xyz",
+            "https://updates.push.services.mozilla.com/wpush/v2/abc",
+        ] {
+            validate_push_subscription(&sub(ok)).unwrap_or_else(|err| panic!("{ok} should be accepted: {err}"));
+        }
+        for bad in [
+            "http://web.push.apple.com/abc",
+            "https://127.0.0.1/push",
+            "https://[::1]/push",
+            "https://localhost/push",
+            "https://push.localhost/abc",
+            "https://printer.local/abc",
+            "https://metadata.google.internal/abc",
+            "https://intranet/push",
+            "https://user:pass@web.push.apple.com/abc",
+            "not a url",
+        ] {
+            assert!(validate_push_subscription(&sub(bad)).is_err(), "{bad} should be rejected");
+        }
     }
 }

@@ -118,17 +118,50 @@ fn local_loopback_host(addr: SocketAddr) -> String {
     }
 }
 
+/// Reject anything that is not a plain origin-form `/api/...` path.
+///
+/// Parses the candidate through a URL parser anchored to a dummy origin and
+/// verifies that the host is unchanged, no dot segments or encoded traversal
+/// slipped in, and the normalized path still lives under `/api/`.
+fn valid_api_path(path: &str) -> bool {
+    if path.contains('\r') || path.contains('\n') || path.contains('\\') {
+        return false;
+    }
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or("");
+    if path_only.len() <= "/api/".len() {
+        return false;
+    }
+    if path_only.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return false;
+    }
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("http://relay.invalid{path}")) else {
+        return false;
+    };
+    url.host_str() == Some("relay.invalid")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == path_only
+        && url.path().starts_with("/api/")
+}
+
 fn is_allowed_http_path(path: &str) -> bool {
-    path.starts_with("/api/") && !path.contains("://") && !path.contains('\r') && !path.contains('\n')
+    valid_api_path(path)
 }
 
 fn is_allowed_ws_path(path: &str) -> bool {
-    !path.contains('\r')
-        && !path.contains('\n')
-        && (path == "/api/events"
-            || path.starts_with("/api/events?")
-            || path == "/api/attach"
-            || path.starts_with("/api/attach?"))
+    if !valid_api_path(path) {
+        return false;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or("");
+    path_only == "/api/events" || path_only == "/api/attach"
 }
 
 pub fn encode_binary_frame(sid: &str, payload: &[u8]) -> Option<Vec<u8>> {
@@ -597,10 +630,33 @@ mod tests {
     fn path_allowlists_block_non_api_routes() {
         assert!(is_allowed_http_path("/api/rpc"));
         assert!(is_allowed_http_path("/api/pair"));
+        assert!(is_allowed_http_path("/api/rpc?query=..&next=https://x"));
         assert!(!is_allowed_http_path("/"));
         assert!(!is_allowed_http_path("/etc/passwd"));
         assert!(is_allowed_ws_path("/api/events"));
         assert!(is_allowed_ws_path("/api/attach?terminal=abc"));
         assert!(!is_allowed_ws_path("/api/other"));
+    }
+
+    #[test]
+    fn path_allowlists_reject_traversal_and_absolute_urls() {
+        for bad in [
+            "api/rpc",
+            "/api/",
+            "/api//rpc",
+            "/api/../etc/passwd",
+            "/api/rpc/../../evil",
+            "/api/%2e%2e/evil",
+            "/api/rpc%2f..%2fevil",
+            "/api/rpc%5c..",
+            "http://evil.example/api/rpc",
+            "https://evil.example/api/rpc",
+            "//evil.example/api/rpc",
+            "/api/rpc\r\nX-Injected: 1",
+        ] {
+            assert!(!is_allowed_http_path(bad), "{bad:?} should be rejected");
+        }
+        assert!(!is_allowed_ws_path("/api/events/../rpc"));
+        assert!(!is_allowed_ws_path("/api/other?x=/api/events"));
     }
 }
