@@ -258,7 +258,10 @@ async fn rpc(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<Rpc
             ApiError::new("denied", format!("method {:?} is not allowed from the phone", req.method), ""),
         );
     }
-    let params = if req.params.is_null() { json!({}) } else { req.params };
+    let mut params = if req.params.is_null() { json!({}) } else { req.params };
+    if req.method == "terminal.run" {
+        app::resolve_run_params(&mut params);
+    }
     match core::call(&st.config, &req.method, params).await {
         Ok(result) => Json(result).into_response(),
         Err(err) => {

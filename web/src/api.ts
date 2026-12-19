@@ -192,6 +192,7 @@ export async function createPaneApi(params: {
   space?: string;
   pane?: string;
   mode: "split-right" | "split-down" | "tab";
+  machine?: string;
   name?: string;
   folder?: string;
   argv?: string[];

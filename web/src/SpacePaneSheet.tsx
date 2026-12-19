@@ -13,6 +13,7 @@ export type SheetTarget =
       spaceId: string;
       spaceName: string;
       spaceFolder?: string | null;
+      spaceMachine?: string | null;
       primaryPaneId?: string | null;
       paneCount: number;
     };
@@ -303,6 +304,7 @@ export default function SpacePaneSheet({
           space: target.spaceId,
           pane: paneMode === "tab" ? undefined : (target.primaryPaneId ?? undefined),
           mode: paneMode,
+          machine: target.spaceMachine ?? undefined,
           name: paneMode === "tab" && name.trim() ? name.trim() : undefined,
           folder: paneMode === "tab" && folder.trim() ? folder.trim() : undefined,
           argv,

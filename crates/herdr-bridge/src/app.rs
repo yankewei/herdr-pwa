@@ -67,6 +67,8 @@ pub struct PaneNewRequest {
     /// `"split-right"`, `"split-down"`, or `"tab"`.
     #[serde(default = "default_pane_mode")]
     pub mode: String,
+    /// Machine of the target space; absent or blank means local.
+    pub machine: Option<String>,
     pub name: Option<String>,
     pub folder: Option<String>,
     pub argv: Option<Vec<String>>,
@@ -116,12 +118,13 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Fast local lookup of which known coding agent CLIs exist on PATH or common user bin dirs.
-pub fn discover_agent_presets() -> Vec<AgentPreset> {
+/// PATH plus common user bin dirs, where an app launched from Finder may lack
+/// the interactive shell PATH (e.g. ~/.opencode/bin is added in ~/.zshrc).
+fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> =
         std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(home) = home_dir() {
-        for rel in [".local/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin"] {
+        for rel in [".local/bin", ".opencode/bin", ".cargo/bin", ".bun/bin", ".npm-global/bin"] {
             dirs.push(home.join(rel));
         }
     }
@@ -132,33 +135,40 @@ pub fn discover_agent_presets() -> Vec<AgentPreset> {
     }
     let mut seen = HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
+/// Fast local lookup of which known coding agent CLIs exist on PATH or common user bin dirs.
+pub fn discover_agent_presets() -> Vec<AgentPreset> {
+    let dirs = search_dirs();
 
     KNOWN_AGENTS
         .iter()
         .map(|(key, label, argv)| {
             let cmd = argv[0];
-            let installed = command_exists(cmd, &dirs);
+            let installed = find_executable(cmd, &dirs).is_some();
             AgentPreset { key, label, argv, installed }
         })
         .collect()
 }
 
-fn command_exists(cmd: &str, dirs: &[PathBuf]) -> bool {
+fn find_executable(cmd: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(cmd);
         if is_executable(&candidate) {
-            return true;
+            return Some(candidate);
         }
         #[cfg(windows)]
         {
             for ext in ["exe", "cmd", "bat"] {
-                if candidate.with_extension(ext).is_file() {
-                    return true;
+                let with_ext = candidate.with_file_name(format!("{cmd}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
                 }
             }
         }
     }
-    false
+    None
 }
 
 #[cfg(unix)]
@@ -253,8 +263,64 @@ fn clean_argv(v: Option<Vec<String>>) -> Option<Vec<String>> {
     if items.is_empty() { None } else { Some(items) }
 }
 
+/// Resolve a bare program name to an absolute path before handing argv to
+/// herdr-app. Splits spawn argv directly in the core's environment, whose
+/// PATH lacks interactive-shell entries such as ~/.opencode/bin.
+/// Only the entry executable is resolved: script shebangs like `env node`
+/// still rely on the spawn PATH finding their interpreter.
+fn resolve_argv(v: Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut items = clean_argv(v)?;
+    let program = items[0].clone();
+    if !program.contains('/') && !program.contains('\\') {
+        let dirs = search_dirs();
+        if let Some(path) = find_executable(&program, &dirs) {
+            items[0] = path.to_string_lossy().into_owned();
+        }
+    }
+    Some(items)
+}
+
+fn is_local_machine(machine: Option<&str>) -> bool {
+    machine.is_none_or(|m| m.trim().is_empty())
+}
+
+/// Local program names can be resolved to this machine's absolute paths;
+/// remote targets must keep bare names for the remote PATH.
+fn argv_for_target(v: Option<Vec<String>>, machine: Option<&str>) -> Option<Vec<String>> {
+    if is_local_machine(machine) { resolve_argv(v) } else { clean_argv(v) }
+}
+
+/// For a local `terminal.run` request, resolve a bare program name in `argv`.
+/// Remote (`on`) requests and template names are left untouched.
+pub(crate) fn resolve_run_params(params: &mut Value) {
+    let dirs = search_dirs();
+    let templates = crate::config::config_home().join("herdr-core").join("templates");
+    resolve_run_params_in(params, &dirs, &templates);
+}
+
+fn resolve_run_params_in(params: &mut Value, dirs: &[PathBuf], templates: &Path) {
+    let remote = params.get("on").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty());
+    if remote {
+        return;
+    }
+    let Some(argv) = params.get_mut("argv").and_then(Value::as_array_mut) else { return };
+    let Some(first) = argv.first().and_then(Value::as_str) else { return };
+    let program = first.trim();
+    if program.is_empty()
+        || program.contains('/')
+        || program.contains('\\')
+        || templates.join(format!("{program}.md")).is_file()
+    {
+        return;
+    }
+    if let Some(path) = find_executable(program, dirs) {
+        argv[0] = Value::String(path.to_string_lossy().into_owned());
+    }
+}
+
 pub async fn space_new(req: SpaceNewRequest) -> Result<Value, ApiError> {
     let mut args = serde_json::Map::new();
+    let machine = req.machine.map(|m| m.trim().to_string());
     if let Some(name) = clean_opt(req.name) {
         args.insert("name".into(), Value::String(name));
     }
@@ -264,15 +330,15 @@ pub async fn space_new(req: SpaceNewRequest) -> Result<Value, ApiError> {
     if let Some(tab) = clean_opt(req.tab) {
         args.insert("tab".into(), Value::String(tab));
     }
-    if let Some(argv) = clean_argv(req.argv) {
+    if let Some(argv) = argv_for_target(req.argv, machine.as_deref()) {
         args.insert("argv".into(), json!(argv));
     }
     if let Some(task) = clean_opt(req.task) {
         args.insert("task".into(), Value::String(task));
     }
-    if let Some(machine) = req.machine {
+    if let Some(machine) = machine {
         // Empty string explicitly selects this computer in herdr-app.
-        args.insert("machine".into(), Value::String(machine.trim().to_string()));
+        args.insert("machine".into(), Value::String(machine));
     }
     args.insert("focus".into(), Value::Bool(req.focus.unwrap_or(false)));
 
@@ -289,7 +355,7 @@ pub async fn space_close(req: SpaceCloseRequest) -> Result<Value, ApiError> {
 
 pub async fn pane_new(req: PaneNewRequest) -> Result<Value, ApiError> {
     let mode = req.mode.trim();
-    let argv = clean_argv(req.argv);
+    let argv = argv_for_target(req.argv, req.machine.as_deref());
     match mode {
         "split-right" | "split-down" => {
             let direction = if mode == "split-down" { "down" } else { "right" };
@@ -472,6 +538,94 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn resolve_argv_makes_bare_program_absolute() {
+        let resolved = resolve_argv(Some(vec!["sh".into(), "-c".into(), "true".into()])).unwrap();
+        assert!(Path::new(&resolved[0]).is_absolute());
+        assert_eq!(resolved[0].rsplit('/').next(), Some("sh"));
+        assert_eq!(&resolved[1..], &["-c", "true"]);
+
+        let keep = resolve_argv(Some(vec!["./script".into()])).unwrap();
+        assert_eq!(keep, vec!["./script".to_string()]);
+
+        let missing = resolve_argv(Some(vec!["definitely-not-a-real-program-xyz".into()])).unwrap();
+        assert_eq!(missing, vec!["definitely-not-a-real-program-xyz".to_string()]);
+    }
+
+    #[test]
+    fn argv_for_target_resolves_only_local_machines() {
+        assert!(is_local_machine(None));
+        assert!(is_local_machine(Some("")));
+        assert!(is_local_machine(Some("   ")));
+        assert!(!is_local_machine(Some("vps")));
+
+        let local = argv_for_target(Some(vec!["sh".into(), "-c".into(), "true".into()]), Some("")).unwrap();
+        assert!(Path::new(&local[0]).is_absolute());
+
+        let remote = argv_for_target(Some(vec!["opencode".into()]), Some("vps")).unwrap();
+        assert_eq!(remote, vec!["opencode".to_string()]);
+    }
+
+    #[test]
+    fn find_executable_skips_non_executable_and_checks_later_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("herdr-pwa-app-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (first, second) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let plain = first.join("tool");
+        std::fs::write(&plain, "not executable").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let real = second.join("tool");
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found = find_executable("tool", &[first, second]).unwrap();
+        assert_eq!(found, real);
+        assert!(find_executable("missing-tool", &[root.join("first"), root.join("second")]).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_run_params_handles_local_remote_and_templates() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("herdr-pwa-app-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let templates = root.join("templates");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&templates).unwrap();
+        let tool = bin.join("opencode");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(templates.join("reviewer.md"), "---\ncommand: opencode\n---\nbody\n").unwrap();
+        let dirs = vec![bin];
+
+        let mut local = json!({"argv": ["opencode", "--help"], "cwd": "/tmp"});
+        resolve_run_params_in(&mut local, &dirs, &templates);
+        assert_eq!(local["argv"][0], tool.to_string_lossy().as_ref());
+        assert_eq!(local["argv"][1], "--help");
+
+        let mut remote = json!({"argv": ["opencode"], "on": "vps"});
+        resolve_run_params_in(&mut remote, &dirs, &templates);
+        assert_eq!(remote["argv"][0], "opencode");
+
+        let mut blank_on = json!({"argv": ["opencode"], "on": "  "});
+        resolve_run_params_in(&mut blank_on, &dirs, &templates);
+        assert_eq!(blank_on["argv"][0], tool.to_string_lossy().as_ref());
+
+        let mut template = json!({"argv": ["reviewer", "review this"]});
+        resolve_run_params_in(&mut template, &dirs, &templates);
+        assert_eq!(template["argv"][0], "reviewer");
+
+        let mut line = json!({"line": "opencode --help"});
+        resolve_run_params_in(&mut line, &dirs, &templates);
+        assert_eq!(line, json!({"line": "opencode --help"}));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn pane_close_falls_back_to_confirmed_space_close_on_last_pane() {

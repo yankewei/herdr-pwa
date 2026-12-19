@@ -50,6 +50,7 @@ export default function TerminalGroupCard({
       spaceId: group.spaceId,
       spaceName: group.name,
       spaceFolder: group.spaceFolder,
+      spaceMachine: group.machine,
       primaryPaneId: group.primaryPaneId,
       paneCount: group.paneCount,
     });
