@@ -264,8 +264,11 @@ async fn pair(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<Pa
     let code = req.code;
     let name = req.name;
     let now = state::now_ms();
-    let outcome = match tokio::task::spawn_blocking(move || state::pair_device(&state_dir, &code, name.as_deref(), now))
-        .await
+    let ttl_ms = st.config.device_ttl_ms();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        state::pair_device_with_ttl(&state_dir, &code, name.as_deref(), now, ttl_ms)
+    })
+    .await
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(err)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal(err.to_string())),

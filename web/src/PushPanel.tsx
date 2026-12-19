@@ -18,9 +18,12 @@ const DEFAULT_PREFS: PushPrefs = {
   done: true,
   error: true,
   finished: false,
+  include_body: false,
 };
 
-const EVENT_ROWS: Array<{ key: keyof PushPrefs; label: string; desc: string }> = [
+type EventPrefKey = "blocked" | "done" | "error" | "finished";
+
+const EVENT_ROWS: Array<{ key: EventPrefKey; label: string; desc: string }> = [
   { key: "blocked", label: "Needs you (blocked)", desc: "Agent asks for approval, confirmation, or input" },
   { key: "done", label: "Task done", desc: "Agent or command reports completion" },
   { key: "error", label: "Error", desc: "Terminal status transitions to error" },
@@ -309,6 +312,25 @@ export default function PushPanel({ open, status, browserSubscribed, publicUrl, 
               </label>
             );
           })}
+        </div>
+
+        <div className="push-section-label">Privacy</div>
+        <div className="push-pref-list">
+          <label className="push-pref-row">
+            <span className="push-pref-text">
+              <span className="push-row-title">Include terminal preview</span>
+              <span className="push-row-desc">
+                Show recent terminal text in the notification body, which may appear on the lock screen
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              className="push-switch"
+              checked={prefs.include_body}
+              disabled={!status}
+              onChange={() => void togglePref("include_body")}
+            />
+          </label>
         </div>
 
         {feedback && (

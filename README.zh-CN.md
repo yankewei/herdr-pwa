@@ -60,13 +60,13 @@ scripts/install.sh
 
 ### 配置
 
-配置是可选的。桥接程序默认监听 `0.0.0.0:8787`，运行时自动探测局域网 IP，并从 `~/.cloudflared/config.yml` 读取匹配的主机名。
+配置是可选的。桥接程序默认监听 `127.0.0.1:8787`（仅本机），通过托管 relay 提供 HTTPS 访问，并从 `~/.cloudflared/config.yml` 读取匹配的主机名。需要同 Wi-Fi 直连时在 `bridge.toml` 中设置 `listen = "0.0.0.0:8787"`。
 
 只在需要覆盖默认值时创建 `~/.config/herdr-pwa/bridge.toml`。示例见 [bridge.example.toml](bridge.example.toml)。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `listen` | `0.0.0.0:8787` | 本地 HTTP/WebSocket 监听地址。设为 `127.0.0.1:8787` 可禁用局域网直连。 |
+| `listen` | `127.0.0.1:8787` | 本地 HTTP/WebSocket 监听地址。设为 `0.0.0.0:8787` 可开启局域网 Wi-Fi 直连（网络内明文 HTTP）。 |
 | `relay_url` | 托管 relay | 用于零配置 HTTPS 和 Web Push 的 Cloudflare Worker relay。设为 `""` 可禁用。 |
 | `public_url` | 自动 | 外部 HTTPS URL 覆盖。留空则使用 `relay_url` 或 `~/.cloudflared/config.yml`。 |
 | `lan_url` | 自动 | 局域网 URL 覆盖，例如 `http://192.168.1.20:8787`。 |
@@ -74,6 +74,7 @@ scripts/install.sh
 | `session` | `default` | `herdr-core` 会话名（`HC_SESSION`）。 |
 | `push_subject` | 自动 | VAPID 联系方式（`mailto:...` 或 `https://...`）。默认为 `public_url`（HTTPS 时），否则使用回退的 `mailto:`。 |
 | `auto_update` | `true` | 允许后台托管服务每 12 小时检查 GitHub Release，校验 checksum 后原子替换二进制并重新执行自身。 |
+| `device_ttl_days` | 未设置 | 新配对设备 token 的有效天数。`0` 或未设置表示永不过期；设置后会要求定期重新配对。 |
 
 桥接程序按以下顺序查找 core 端点：`core_socket`、未配置会话时的 `HC_SOCKET`、`herdr-core` 配置文件中的 socket、会话默认的 runtime/state socket。
 
@@ -135,7 +136,8 @@ herdr-bridge status                   JSON 状态（running, managed, connection
 herdr-bridge service start|stop|install|uninstall
 herdr-bridge devices                  已配对的设备（不含 token）
 herdr-bridge code [--new] [--existing] [--public] [--json] [--qr-dir DIR]
-herdr-bridge revoke <id-or-prefix>
+herdr-bridge revoke <id-or-prefix> | --all
+herdr-bridge rotate-secret              轮换 relay 密钥并重连
 herdr-bridge update [--check] [--version VERSION] [--force] [--no-restart]
 ```
 
@@ -147,6 +149,8 @@ herdr-bridge code --new --json --qr-dir /tmp/herdr-qr           # 优先 Wi-Fi �
 herdr-bridge code --new --public --json --qr-dir /tmp/herdr-qr  # 优先 HTTPS URL
 herdr-bridge devices
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge revoke --all              # 吊销并移除所有已配对设备
+herdr-bridge rotate-secret             # 轮换 relay 密钥；经 relay 配对的设备需重新配对
 herdr-bridge update                    # 下载、校验、替换并重启托管服务
 herdr-bridge update --check            # 仅检查是否有新版本
 ```
@@ -171,7 +175,7 @@ herdr-bridge update --check            # 仅检查是否有新版本
 - `POST /api/pair` — 接受 `{code, name?}`，设置 `HttpOnly` / `SameSite=Strict` cookie，返回 `{device}`。配对码单次有效、5 分钟后过期、错误 5 次后失效，并有速率限制。
 - `GET /api/me` — 已配对设备与桥接信息。
 - `POST /api/rpc` — 接受 `{method, params}`，转发允许的 core 方法（`terminal.*`、`templates.list`、`machine.list`、`server.status`）。
-- `GET /api/push/status`、`POST /api/push/subscribe|unsubscribe|prefs|test` — 每台设备的 Web Push（RFC 8291 `aes128gcm` + RFC 8292 VAPID）订阅与事件过滤。
+- `GET /api/push/status`、`POST /api/push/subscribe|unsubscribe|prefs|test` — 每台设备的 Web Push（RFC 8291 `aes128gcm` + RFC 8292 VAPID）订阅与事件过滤。新配对设备默认关闭 `include_body`，通知正文不携带终端屏幕内容。
 - `GET /api/events` — 文本 WebSocket，发送 `{type:"snapshot", seq, terminals}`，随后发送 core 事件通知。客户端上报 `{type:"visibility", visible}`，使应用在前台时保持推送静默。
 - `GET /api/attach?terminal=...&cols=...&rows=...` — WebSocket，先发送文本 `{type:"ready", ...}` 帧，再发送与 `herdr-core` attach 帧一致的二进制 `[kind u8][payload]` 帧（`DATA`、`CREDIT`、`CLOSE`、`RESIZE`、`FOCUS`、`FACTS`、`SIZE_CONTROL`）。
 
@@ -179,10 +183,12 @@ herdr-bridge update --check            # 仅检查是否有新版本
 
 ### 安全
 
-- 默认监听 `0.0.0.0:8787`，同一 Wi-Fi 下的手机无需额外配置即可连接。设为 `listen = "127.0.0.1:8787"` 可只允许本地隧道或反向代理进入。
+- 默认监听 `127.0.0.1:8787`（仅本机），远程访问走 HTTPS relay 或隧道。只有需要同 Wi-Fi 设备直连时才设置 `listen = "0.0.0.0:8787"`，此时流量（包括 `hp_token` cookie 和终端内容）在该网络中为明文。
 - 配对码为 8 个字符，在请求前保持未激活，单次有效，5 分钟后过期，错误 5 次后失效。`/api/pair` 限制为每 60 秒 15 次请求。
 - 设备 token 保存在带文件锁的 `0600` 状态文件中，通过 `HttpOnly` / `SameSite=Strict` cookie 发送。通过 `X-Forwarded-Proto: https` 或匹配的 HTTPS 公网主机访问时会添加 `Secure`。
-- 吊销设备会立即拒绝新请求，并在 5 秒内关闭活跃 WebSocket。
+- 吊销设备会立即拒绝新请求，并在 5 秒内关闭活跃 WebSocket。`herdr-bridge revoke --all` 可一次取消全部配对。
+- 设备 token 默认永不过期；可在 `bridge.toml` 中设置 `device_ttl_days` 为新配对设置有效期。托管 relay 会终止 TLS，能看到转发的请求头（含 `hp_token`）和终端内容，应视为受信任的传输方。
+- `herdr-bridge rotate-secret` 会替换 relay 密钥，派生的 bridge ID 随之改变：经 relay 配对的设备需要重新配对，旧密钥也无法再劫持 relay 会话。
 - 任何持有已配对 token 的设备都能以你的用户权限运行命令和读取文件。只配对信任的设备。如需额外登录门禁，可在公网域名前加 Cloudflare Access。
 - 桥接程序和 PWA 不收集任何遥测。
 

@@ -96,6 +96,11 @@ pub struct PushPrefs {
     pub error: bool,
     #[serde(default)]
     pub finished: bool,
+    /// Include terminal screen text in the notification body. Legacy persisted
+    /// devices without this field keep the old behavior (true); newly paired
+    /// devices start with `false` (see `Default`).
+    #[serde(default = "default_true")]
+    pub include_body: bool,
 }
 
 fn default_true() -> bool {
@@ -104,7 +109,7 @@ fn default_true() -> bool {
 
 impl Default for PushPrefs {
     fn default() -> Self {
-        PushPrefs { blocked: true, done: true, error: true, finished: false }
+        PushPrefs { blocked: true, done: true, error: true, finished: false, include_body: false }
     }
 }
 
@@ -119,6 +124,9 @@ pub struct Device {
     pub push_subscriptions: Vec<PushSubscription>,
     #[serde(default)]
     pub push_prefs: PushPrefs,
+    /// Absolute expiry timestamp (ms since epoch); `None` means never expires.
+    #[serde(default)]
+    pub expires_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,11 +151,18 @@ pub struct DeviceView {
     pub name: String,
     pub created_ms: u64,
     pub last_seen_ms: u64,
+    pub expires_ms: Option<u64>,
 }
 
 impl From<&Device> for DeviceView {
     fn from(d: &Device) -> Self {
-        DeviceView { id: d.id.clone(), name: d.name.clone(), created_ms: d.created_ms, last_seen_ms: d.last_seen_ms }
+        DeviceView {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            created_ms: d.created_ms,
+            last_seen_ms: d.last_seen_ms,
+            expires_ms: d.expires_ms,
+        }
     }
 }
 
@@ -267,15 +282,30 @@ fn save_unlocked(dir: &Path, state: &Persisted) -> Result<()> {
 
 /// Return the persisted relay secret, generating and saving a new 32-byte
 /// base64url secret if none exists yet.
+fn random_relay_secret() -> String {
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill(&mut raw);
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
 pub fn ensure_relay_secret(dir: &Path) -> Result<String> {
     let _lock = StateLock::acquire(dir)?;
     let mut state = load_unlocked(dir)?;
     if let Some(secret) = state.relay_secret.as_deref().filter(|s| s.len() >= 32) {
         return Ok(secret.to_string());
     }
-    let mut raw = [0u8; 32];
-    rand::thread_rng().fill(&mut raw);
-    let secret = URL_SAFE_NO_PAD.encode(raw);
+    let secret = random_relay_secret();
+    state.relay_secret = Some(secret.clone());
+    save_unlocked(dir, &state)?;
+    Ok(secret)
+}
+
+/// Replace the relay secret with a fresh random one. The derived bridge ID
+/// changes, so devices paired through the relay must pair again.
+pub fn rotate_relay_secret(dir: &Path) -> Result<String> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let secret = random_relay_secret();
     state.relay_secret = Some(secret.clone());
     save_unlocked(dir, &state)?;
     Ok(secret)
@@ -306,9 +336,14 @@ pub fn list_devices(dir: &Path) -> Result<Vec<DeviceView>> {
     Ok(load(dir)?.devices.iter().map(DeviceView::from).collect())
 }
 
+fn device_expired(device: &Device, now: u64) -> bool {
+    device.expires_ms.is_some_and(|expires_ms| expires_ms <= now)
+}
+
 pub fn has_device(dir: &Path, device_id: &str) -> Result<bool> {
+    let now = now_ms();
     let state = load(dir)?;
-    Ok(state.devices.iter().any(|d| d.id == device_id))
+    Ok(state.devices.iter().any(|d| d.id == device_id && !device_expired(d, now)))
 }
 
 /// Return the currently active (unexpired) pairing code without creating a new one.
@@ -352,7 +387,19 @@ impl std::fmt::Display for PairError {
 }
 
 /// Consume a one-time pairing code and create a device with its own token.
+#[cfg(test)]
 pub fn pair_device(dir: &Path, code: &str, name: Option<&str>, now: u64) -> Result<Result<Device, PairError>> {
+    pair_device_with_ttl(dir, code, name, now, None)
+}
+
+/// Like [`pair_device`], but sets an optional token lifetime (`ttl_ms`).
+pub fn pair_device_with_ttl(
+    dir: &Path,
+    code: &str,
+    name: Option<&str>,
+    now: u64,
+    ttl_ms: Option<u64>,
+) -> Result<Result<Device, PairError>> {
     let _lock = StateLock::acquire(dir)?;
     let mut state = load_unlocked(dir)?;
     let Some(mut pairing) = state.pairing.clone() else {
@@ -389,6 +436,7 @@ pub fn pair_device(dir: &Path, code: &str, name: Option<&str>, now: u64) -> Resu
         last_seen_ms: now,
         push_subscriptions: Vec::new(),
         push_prefs: PushPrefs::default(),
+        expires_ms: ttl_ms.map(|ttl| now.saturating_add(ttl)),
     };
     state.devices.push(device.clone());
     state.pairing = None;
@@ -402,6 +450,11 @@ pub fn find_token(dir: &Path, token: &str, now: u64) -> Result<Option<DeviceView
     let Some(index) = state.devices.iter().position(|d| constant_time_eq(d.token.as_bytes(), token.as_bytes())) else {
         return Ok(None);
     };
+    if device_expired(&state.devices[index], now) {
+        state.devices.remove(index);
+        save_unlocked(dir, &state)?;
+        return Ok(None);
+    }
     if now.saturating_sub(state.devices[index].last_seen_ms) >= 30_000 {
         state.devices[index].last_seen_ms = now;
         save_unlocked(dir, &state)?;
@@ -443,6 +496,18 @@ pub fn revoke(dir: &Path, selector: &str) -> Result<Option<String>> {
     let removed = state.devices.remove(index);
     save_unlocked(dir, &state)?;
     Ok(Some(removed.id))
+}
+
+/// Remove every paired device and return how many were revoked.
+pub fn revoke_all(dir: &Path) -> Result<usize> {
+    let _lock = StateLock::acquire(dir)?;
+    let mut state = load_unlocked(dir)?;
+    let removed = state.devices.len();
+    if removed > 0 {
+        state.devices.clear();
+        save_unlocked(dir, &state)?;
+    }
+    Ok(removed)
 }
 
 fn generate_vapid_keys() -> VapidKeys {
@@ -702,6 +767,7 @@ mod tests {
                     last_seen_ms: 10,
                     push_subscriptions: Vec::new(),
                     push_prefs: PushPrefs::default(),
+                    expires_ms: None,
                 },
                 Device {
                     id: "abcd2222".into(),
@@ -711,6 +777,7 @@ mod tests {
                     last_seen_ms: 20,
                     push_subscriptions: Vec::new(),
                     push_prefs: PushPrefs::default(),
+                    expires_ms: None,
                 },
             ],
             pairing: None,
@@ -736,7 +803,10 @@ mod tests {
 
         let pairing = current_or_new_pairing(&dir, true, 10).unwrap();
         let device = pair_device(&dir, &pairing.code, Some("iPhone"), 10).unwrap().unwrap();
-        assert_eq!(device.push_prefs, PushPrefs { blocked: true, done: true, error: true, finished: false });
+        assert_eq!(
+            device.push_prefs,
+            PushPrefs { blocked: true, done: true, error: true, finished: false, include_body: false }
+        );
 
         let ua = p256::SecretKey::random(&mut rand::thread_rng());
         let p256dh = URL_SAFE_NO_PAD.encode(ua.public_key().to_encoded_point(false).as_bytes());
@@ -842,5 +912,44 @@ mod tests {
         ] {
             assert!(validate_push_subscription(&sub(bad)).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn device_ttl_expires_tokens_and_revoke_all_clears_devices() {
+        let dir = temp_dir("ttl");
+        let pairing = current_or_new_pairing(&dir, true, 1_000).unwrap();
+        let device = pair_device_with_ttl(&dir, &pairing.code, Some("Temp"), 1_000, Some(5_000)).unwrap().unwrap();
+        assert_eq!(device.expires_ms, Some(6_000));
+        assert!(find_token(&dir, &device.token, 5_999).unwrap().is_some());
+        assert!(find_token(&dir, &device.token, 6_000).unwrap().is_none());
+        assert!(!has_device(&dir, &device.id).unwrap());
+
+        let pairing = current_or_new_pairing(&dir, true, 7_000).unwrap();
+        let d1 = pair_device(&dir, &pairing.code, None, 7_000).unwrap().unwrap();
+        assert!(d1.expires_ms.is_none());
+        let pairing = current_or_new_pairing(&dir, true, 8_000).unwrap();
+        pair_device(&dir, &pairing.code, None, 8_000).unwrap().unwrap();
+        assert_eq!(revoke_all(&dir).unwrap(), 2);
+        assert!(list_devices(&dir).unwrap().is_empty());
+        assert_eq!(revoke_all(&dir).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_push_prefs_keep_body_and_new_devices_default_to_private() {
+        let legacy: PushPrefs = serde_json::from_str(r#"{"blocked":true,"done":true,"error":true}"#).unwrap();
+        assert!(legacy.include_body);
+        assert!(!PushPrefs::default().include_body);
+    }
+
+    #[test]
+    fn rotate_relay_secret_changes_bridge_id_and_persists() {
+        let dir = temp_dir("rotate");
+        let first = ensure_relay_secret(&dir).unwrap();
+        let rotated = rotate_relay_secret(&dir).unwrap();
+        assert_ne!(first, rotated);
+        assert_eq!(ensure_relay_secret(&dir).unwrap(), rotated);
+        assert_ne!(derive_bridge_id(&first), derive_bridge_id(&rotated));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,13 +60,13 @@ scripts/install.sh
 
 ### Configuration
 
-Configuration is optional. The bridge works out of the box on `0.0.0.0:8787`, detects your LAN IP at runtime, and reads a matching hostname from `~/.cloudflared/config.yml`.
+Configuration is optional. The bridge works out of the box on `127.0.0.1:8787` (loopback only), reaches the hosted relay for HTTPS, and reads a matching hostname from `~/.cloudflared/config.yml`. Set `listen = "0.0.0.0:8787"` to accept direct Wi-Fi LAN connections.
 
 Create `~/.config/herdr-pwa/bridge.toml` only to override a default. See [bridge.example.toml](bridge.example.toml).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `listen` | `0.0.0.0:8787` | Local HTTP/WebSocket bind address. Use `127.0.0.1:8787` to disable direct LAN access. |
+| `listen` | `127.0.0.1:8787` | Local HTTP/WebSocket bind address. Set `0.0.0.0:8787` to enable direct Wi-Fi LAN access (plain HTTP on your network). |
 | `relay_url` | hosted relay | Cloudflare Worker relay for zero-config HTTPS and Web Push. Set to `""` to disable. |
 | `public_url` | auto | External HTTPS URL override. Leave unset to use `relay_url` or `~/.cloudflared/config.yml`. |
 | `lan_url` | auto | LAN URL override, e.g. `http://192.168.1.20:8787`. |
@@ -74,6 +74,7 @@ Create `~/.config/herdr-pwa/bridge.toml` only to override a default. See [bridge
 | `session` | `default` | `herdr-core` session name (`HC_SESSION`). |
 | `push_subject` | auto | VAPID contact (`mailto:...` or `https://...`). Defaults to `public_url` when HTTPS, otherwise a fallback `mailto:`. |
 | `auto_update` | `true` | Let the managed background bridge check GitHub Releases every 12 hours, verify the checksum, replace its binary atomically, and re-exec itself. |
+| `device_ttl_days` | unset | Lifetime of newly paired device tokens in days. `0` or unset means tokens never expire; set it to force periodic re-pairing. |
 
 The bridge finds the core endpoint in this order: `core_socket`, then `HC_SOCKET` when no session is set, then the socket in the `herdr-core` config file, then the default runtime/state socket for the session.
 
@@ -137,7 +138,8 @@ herdr-bridge status                   JSON status (running, managed, connections
 herdr-bridge service start|stop|install|uninstall
 herdr-bridge devices                  paired devices (no tokens)
 herdr-bridge code [--new] [--existing] [--public] [--json] [--qr-dir DIR]
-herdr-bridge revoke <id-or-prefix>
+herdr-bridge revoke <id-or-prefix> | --all
+herdr-bridge rotate-secret               rotate the relay secret and reconnect
 herdr-bridge update [--check] [--version VERSION] [--force] [--no-restart]
 ```
 
@@ -149,6 +151,8 @@ herdr-bridge code --new --json --qr-dir /tmp/herdr-qr           # prefers Wi-Fi 
 herdr-bridge code --new --public --json --qr-dir /tmp/herdr-qr  # prefers HTTPS URL
 herdr-bridge devices
 herdr-bridge revoke <id-or-prefix>
+herdr-bridge revoke --all              # unpair every device
+herdr-bridge rotate-secret             # rotate relay secret; relay-paired devices must pair again
 herdr-bridge update                    # download, verify, replace, and restart the managed service
 herdr-bridge update --check            # only check whether a newer release exists
 ```
@@ -173,7 +177,7 @@ Every `/api/*` route except `/api/health` and `/api/pair` requires the `hp_token
 - `POST /api/pair` — accepts `{code, name?}`, sets the `HttpOnly` / `SameSite=Strict` cookie, returns `{device}`. Codes work once, expire after 5 minutes, invalidate after 5 wrong guesses, and are rate-limited.
 - `GET /api/me` — paired device and bridge info.
 - `POST /api/rpc` — accepts `{method, params}` and forwards allowed core methods (`terminal.*`, `templates.list`, `machine.list`, `server.status`).
-- `GET /api/push/status`, `POST /api/push/subscribe|unsubscribe|prefs|test` — per-device Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID) subscriptions and event filters.
+- `GET /api/push/status`, `POST /api/push/subscribe|unsubscribe|prefs|test` — per-device Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID) subscriptions and event filters. `include_body` is off by default for new devices so notification bodies do not carry terminal screen text.
 - `GET /api/events` — text WebSocket sending `{type:"snapshot", seq, terminals}` then core event notifications. Clients report `{type:"visibility", visible}` so push stays silent in the foreground.
 - `GET /api/attach?terminal=...&cols=...&rows=...` — WebSocket sending a text `{type:"ready", ...}` frame then binary `[kind u8][payload]` frames matching `herdr-core` attach frames (`DATA`, `CREDIT`, `CLOSE`, `RESIZE`, `FOCUS`, `FACTS`, `SIZE_CONTROL`).
 
@@ -181,10 +185,12 @@ The bridge opens one core connection per RPC, one plain connection per event sub
 
 ### Security
 
-- Default listen address is `0.0.0.0:8787` so phones on the same Wi-Fi work without setup. Set `listen = "127.0.0.1:8787"` to restrict traffic to a local tunnel or reverse proxy.
+- Default listen address is `127.0.0.1:8787` (loopback only); remote access goes through the HTTPS relay or a tunnel. Set `listen = "0.0.0.0:8787"` only if you want plain HTTP access from devices on your Wi-Fi network, since traffic (including the `hp_token` cookie and terminal contents) is unencrypted there.
 - Pairing codes are 8 characters, inactive until requested, single-use, expire after 5 minutes, and invalidate after 5 wrong attempts. `/api/pair` is limited to 15 requests per 60 seconds.
 - Device tokens live in a file-locked `0600` state file and are sent in `HttpOnly` / `SameSite=Strict` cookies. `Secure` is added for HTTPS via `X-Forwarded-Proto: https` or a matching HTTPS public host.
-- Revoking a device rejects new requests immediately and closes active WebSockets within 5 seconds.
+- Revoking a device rejects new requests immediately and closes active WebSockets within 5 seconds. `herdr-bridge revoke --all` unpairs everything.
+- Device tokens never expire by default; set `device_ttl_days` in `bridge.toml` to give new pairings a lifetime. Only treat the hosted relay as a trusted transport operator: the relay terminates TLS and sees forwarded headers (including `hp_token`) and terminal payloads.
+- `herdr-bridge rotate-secret` replaces the relay secret. The derived bridge ID changes, so devices paired through the relay must pair again; the old relay secret can no longer hijack the relay session.
 - Anyone with a paired token can run commands and read files with your user permissions. Pair only devices you trust. Put Cloudflare Access in front of a public hostname for an extra login gate.
 - The bridge and PWA collect no telemetry.
 

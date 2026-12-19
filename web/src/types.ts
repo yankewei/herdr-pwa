@@ -46,6 +46,7 @@ export interface DeviceView {
   name: string;
   created_ms: number;
   last_seen_ms: number;
+  expires_ms?: number | null;
 }
 
 export interface MeResponse {
@@ -65,6 +66,7 @@ export interface PushPrefs {
   done: boolean;
   error: boolean;
   finished: boolean;
+  include_body: boolean;
 }
 
 export interface PushStatusResponse {

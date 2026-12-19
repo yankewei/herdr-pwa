@@ -57,7 +57,15 @@ enum Cmd {
         qr_dir: Option<PathBuf>,
     },
     /// Revoke a paired device by id or id prefix.
-    Revoke { device: String },
+    Revoke {
+        /// Device id or unique id prefix (omit when using --all).
+        device: Option<String>,
+        /// Revoke every paired device.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Rotate the relay secret and reconnect the relay.
+    RotateSecret,
     /// Internal: refresh the embedded Herdr app mod from this executable.
     #[command(name = "__refresh-mod", hide = true)]
     RefreshMod,
@@ -193,10 +201,47 @@ async fn run() -> Result<()> {
             };
             print_json(&serde_json::to_value(view)?)
         }
-        Cmd::Revoke { device } => match state::revoke(&state_dir, &device)? {
-            Some(id) => print_json(&json!({"revoked": id})),
-            None => bail!("no paired device matches {device:?}"),
-        },
+        Cmd::Revoke { device, all } => {
+            if all {
+                if device.is_some() {
+                    bail!("pass either a device id or --all, not both");
+                }
+                let count = state::revoke_all(&state_dir)?;
+                print_json(&json!({"revoked_all": count}))
+            } else {
+                let device = device.as_deref().context("give a device id or prefix, or pass --all")?;
+                match state::revoke(&state_dir, device)? {
+                    Some(id) => print_json(&json!({"revoked": id})),
+                    None => bail!("no paired device matches {device:?}"),
+                }
+            }
+        }
+        Cmd::RotateSecret => {
+            let secret = state::rotate_relay_secret(&state_dir)?;
+            let bridge_id = state::derive_bridge_id(&secret);
+            let status = service::status_json(&config_path, &config, &state_dir).await;
+            let running = status["running"].as_bool() == Some(true);
+            let managed = status["managed"].as_bool() == Some(true);
+            let mut restarted = false;
+            if running && managed {
+                if setup::has_os_autostart() {
+                    restarted = setup::restart_autostart(&config, &state_dir).await?;
+                } else {
+                    let exe = std::env::current_exe().context("locate herdr-bridge executable")?;
+                    service::stop_service(&config_path, &config, &state_dir).await?;
+                    service::start_service_with_exe(&exe, cli.config.as_deref(), &config_path, &config, &state_dir)
+                        .await?;
+                    restarted = true;
+                }
+            }
+            print_json(&json!({
+                "rotated": true,
+                "bridge_id": bridge_id,
+                "restarted": restarted,
+                "restart_required": running && !restarted,
+                "note": "Devices paired through the relay must pair again; direct LAN/Wi-Fi devices keep working.",
+            }))
+        }
         Cmd::RefreshMod => unreachable!("handled before loading config"),
         Cmd::Update { check, version, force, no_restart } => {
             let exe = std::env::current_exe().context("locate herdr-bridge executable")?;

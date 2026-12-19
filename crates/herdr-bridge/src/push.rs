@@ -219,7 +219,8 @@ impl PushService {
             }
         };
 
-        let mut subs = Vec::new();
+        let mut verbose_subs = Vec::new();
+        let mut compact_subs = Vec::new();
         for target in targets {
             if !kind.matches_prefs(target.prefs) {
                 continue;
@@ -227,27 +228,34 @@ impl PushService {
             if self.visibility.is_visible(&target.device_id) {
                 continue;
             }
-            subs.extend(target.subscriptions);
-        }
-        if subs.is_empty() {
-            return;
+            if target.prefs.include_body {
+                verbose_subs.extend(target.subscriptions);
+            } else {
+                compact_subs.extend(target.subscriptions);
+            }
         }
 
-        match self.deliver_to_subscriptions(&subs, kind, &notification).await {
-            Ok(summary) => {
-                if !summary.errors.is_empty() {
-                    eprintln!(
-                        "herdr-bridge: push {} sent={} failed={} pruned={}: {}",
-                        kind.as_str(),
-                        summary.sent,
-                        summary.failed,
-                        summary.pruned,
-                        summary.errors.join("; ")
-                    );
-                }
+        for (subs, include_body) in [(compact_subs, false), (verbose_subs, true)] {
+            if subs.is_empty() {
+                continue;
             }
-            Err(err) => {
-                eprintln!("herdr-bridge: push delivery error: {err:#}");
+            let payload = notification_for_prefs(&notification, kind, include_body);
+            match self.deliver_to_subscriptions(&subs, kind, &payload).await {
+                Ok(summary) => {
+                    if !summary.errors.is_empty() {
+                        eprintln!(
+                            "herdr-bridge: push {} sent={} failed={} pruned={}: {}",
+                            kind.as_str(),
+                            summary.sent,
+                            summary.failed,
+                            summary.pruned,
+                            summary.errors.join("; ")
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("herdr-bridge: push delivery error: {err:#}");
+                }
             }
         }
     }
@@ -733,6 +741,28 @@ impl EventTracker {
     }
 }
 
+/// Strip terminal screen text from the notification body unless the device
+/// opted in to previews (`PushPrefs::include_body`).
+fn notification_for_prefs(
+    notification: &PushNotification,
+    kind: PushEventKind,
+    include_body: bool,
+) -> PushNotification {
+    if include_body {
+        return notification.clone();
+    }
+    let mut compact = notification.clone();
+    compact.body = match kind {
+        PushEventKind::Blocked => "Needs your input.",
+        PushEventKind::Done => "Task completed.",
+        PushEventKind::Error => "Terminal reported an error.",
+        PushEventKind::Finished => "Process finished.",
+        PushEventKind::Test => "Push notifications are working on this device.",
+    }
+    .into();
+    compact
+}
+
 fn classify_status_transition(
     terminal: &TerminalState,
     prev: Option<&EffectiveStatus>,
@@ -1209,5 +1239,25 @@ mod tests {
         assert!(!tracker.is_visible("dev1"));
         drop(g1);
         assert!(!tracker.is_visible("dev1"));
+    }
+
+    #[test]
+    fn compact_notification_strips_terminal_body_unless_enabled() {
+        let original = PushNotification {
+            title: "dev · Blocked".into(),
+            body: "secret token in terminal output".into(),
+            terminal: Some("t1".into()),
+            kind: "blocked",
+            tag: "herdr:t1".into(),
+            url: "/terminal/t1".into(),
+            badge: Some(1),
+        };
+        let compact = notification_for_prefs(&original, PushEventKind::Blocked, false);
+        assert_eq!(compact.title, original.title);
+        assert_eq!(compact.body, "Needs your input.");
+        assert!(!compact.body.contains("secret"));
+        assert_eq!(compact.url, original.url);
+        let full = notification_for_prefs(&original, PushEventKind::Blocked, true);
+        assert_eq!(full.body, original.body);
     }
 }

@@ -45,10 +45,14 @@ pub struct Config {
     /// re-exec itself after installing a newer version. Defaults to true.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// Lifetime of newly paired device tokens in days. `0` or unset means
+    /// tokens never expire (existing devices without a stored expiry keep working).
+    #[serde(default)]
+    pub device_ttl_days: Option<u64>,
 }
 
 fn default_listen() -> String {
-    "0.0.0.0:8787".into()
+    "127.0.0.1:8787".into()
 }
 
 impl Default for Config {
@@ -62,6 +66,7 @@ impl Default for Config {
             session: None,
             push_subject: String::new(),
             auto_update: None,
+            device_ttl_days: None,
         }
     }
 }
@@ -108,6 +113,11 @@ impl Config {
             }
         }
         self.auto_update.unwrap_or(true)
+    }
+
+    /// Lifetime for newly paired device tokens, derived from `device_ttl_days`.
+    pub fn device_ttl_ms(&self) -> Option<u64> {
+        self.device_ttl_days.filter(|days| *days > 0).map(|days| days.saturating_mul(24 * 60 * 60 * 1000))
     }
 
     /// Effective Cloudflare Worker relay URL, without a trailing slash.
@@ -528,10 +538,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_uses_all_interfaces() {
+    fn default_config_listens_on_loopback_only() {
         let cfg = Config::default();
-        assert_eq!(cfg.listen, "0.0.0.0:8787");
+        assert_eq!(cfg.listen, "127.0.0.1:8787");
         assert!(cfg.explicit_public_url().is_none());
+        assert!(cfg.lan_url().is_none());
+        assert!(cfg.device_ttl_ms().is_none());
+    }
+
+    #[test]
+    fn device_ttl_days_maps_to_milliseconds() {
+        let cfg = Config { device_ttl_days: Some(30), ..Config::default() };
+        assert_eq!(cfg.device_ttl_ms(), Some(30 * 24 * 60 * 60 * 1000));
+        let cfg = Config { device_ttl_days: Some(0), ..Config::default() };
+        assert!(cfg.device_ttl_ms().is_none());
     }
 
     #[test]
